@@ -3,10 +3,9 @@
 #include "../DSP/Engine.h"
 #include "AutoPhaseLookAndFeel.h"
 
-// WAVES: the latest hit drawn as lines over its Kick Length, in the focus band, so you can see
-// whether the kick and the bass swing the same way. Kick in amber; bass before the rotation in
-// grey, after it in cyan. The bass is drawn as heard (through the duck, shaded where it's held
-// down). Kick and bass are each scaled to their own peak: this is about timing, not level.
+// The latest hit drawn as lines over the kick window, in the low end, so you can see whether the
+// kick and the bass swing the same way. Kick in amber; bass before the rotation in grey, after it
+// in cyan. Kick and bass are each scaled to their own peak: this is about timing, not level.
 class WaveView : public juce::Component
 {
 public:
@@ -20,6 +19,12 @@ public:
             shownVersion = v;
             repaint();
         }
+    }
+
+    // What AUTO did on the latest hit, shown in the header line.
+    void setReadout(const juce::String& text, juce::Colour colour)
+    {
+        if (text != readout || colour != readoutColour) { readout = text; readoutColour = colour; repaint(); }
     }
 
     void paint(juce::Graphics& g) override
@@ -59,29 +64,17 @@ public:
         {
             g.setColour(muted);
             g.setFont(Font(FontOptions{}.withHeight(13.f)));
-            g.drawText("Waiting for a kick...", plot, Justification::centred);
+            g.drawText("WAITING FOR A KICK", plot, Justification::centred);
             return;
         }
 
-        // the duck: shade where the bass is held down
-        for (int i = 0; i + 1 < n; ++i)
-        {
-            float shade = 1.f - jlimit(0.f, 1.f, engine.wvDuck[(size_t) i].load());
-            if (shade < 0.02f) continue;
-            g.setColour(Colours::black.withAlpha(0.35f * shade));
-            g.fillRect(Rectangle<float>(xAt(i), plot.getY(), xAt(i + 1) - xAt(i) + 0.5f, plot.getHeight()));
-        }
-
-        // bass lines as heard: scaled by the duck, so the part the duck mutes stays flat
-        auto heard = [&] (auto& wave, int i) { return wave[(size_t) i].load() * jlimit(0.f, 1.f, engine.wvDuck[(size_t) i].load()); };
-        float kp = 1e-6f, bp = 1e-6f, raw = 1e-6f;
+        float kp = 1e-6f, bp = 1e-6f;
         for (int i = 0; i < n; ++i)
         {
-            kp  = jmax(kp, std::abs(engine.wvKick[(size_t) i].load()));
-            bp  = jmax(bp, std::abs(heard(engine.wvBefore, i)), std::abs(heard(engine.wvAfter, i)));
-            raw = jmax(raw, std::abs(engine.wvBefore[(size_t) i].load()));
+            kp = jmax(kp, std::abs(engine.wvKick[(size_t) i].load()));
+            bp = jmax(bp, std::abs(engine.wvBefore[(size_t) i].load()), std::abs(engine.wvAfter[(size_t) i].load()));
         }
-        bp = jmax(bp, 0.05f * raw);   // a near-closed duck mustn't blow its leftovers up to full size
+        auto heard = [&] (auto& wave, int i) { return wave[(size_t) i].load(); };
         const float half = plot.getHeight() * 0.46f, mid = plot.getCentreY();
 
         auto line = [&] (auto value)
@@ -108,6 +101,8 @@ public:
 private:
     Engine& engine;
     int shownVersion = 0;
+    juce::String readout;
+    juce::Colour readoutColour;
 
     void drawLegend(juce::Graphics& g, juce::Rectangle<float> r)
     {
@@ -125,9 +120,13 @@ private:
         key(amber, "KICK", 60.f);
         key(muted.withAlpha(0.7f), "BASS BEFORE", 104.f);
         key(hot, "BASS AFTER", 98.f);
-        g.setColour(muted.withAlpha(0.75f));
-        g.setFont(Font(FontOptions{}.withHeight(10.f)));
-        g.drawText("in phase = peaks line up  |  bass as heard, dark = ducked", r.removeFromLeft(280.f), Justification::centredLeft);
+        if (readout.isNotEmpty())
+        {
+            g.setFont(Font(FontOptions{}.withHeight(11.f).withStyle("Bold")));
+            g.setColour(readoutColour);
+            g.drawText(readout, r.withTrimmedRight(160.f), Justification::centred);
+            g.setFont(Font(FontOptions{}.withHeight(10.f).withStyle("Bold")));
+        }
 
         if (engine.wvVersion.load() == 0) return;
         auto pct = [] (float m) { return String(roundToInt(100.f * m)) + "%"; };

@@ -1,13 +1,38 @@
 # AutoPhase
 
-Kick-and-bass sidechain tool. Goes on the **bass**; the **kick** goes into its sidechain. Every kick:
+Phase only. Goes on the **bass**; the **kick** goes into its sidechain as the reference. On every
+kick the bass is phase-rotated so it pushes the speaker the same way as the kick, so the low end
+adds up instead of cancelling. Nothing is ducked, cut or carved: the bass keeps its level and tone.
+Ducking lives in AutoChain.
 
-- **DUCK** - the drawn curve restarts on the kick (bass silent on its first sample, after a short
-  CLICK fade), over the whole bass, just its sub, or a band.
-- **PHASE** - the bass is phase-rotated (level and tone untouched) so it adds up with the kick
-  wherever the duck lets it through. AUTO only moves while the duck has the bass silent, so you
-  never hear it move; MANUAL is a fixed angle.
-- **SPACE** - up to three narrow cuts where kick and bass overlap, only while the kick plays.
+## How the angle moves without being heard
+- Each kick is found in a look-ahead, and the best angle for that hit is worked out over the
+  kick's body. The bass is held at that angle for the whole hit.
+- **Only when it's worth it.** If the new angle would gain less than 0.25 dB over the angle
+  already held, the angle stays put. Looping patterns settle and stop moving.
+- **In a quiet spot.** Between the last hit and this one, the plugin finds the quietest 10 ms of
+  the bass. If that stretch is 15 dB or more below the bass, the angle moves there in 10 ms.
+- **Otherwise slowly.** For a held sub or a long 808, the angle glides over the whole gap (up to
+  150 ms) and arrives as the kick starts. 180 degrees over 150 ms is a pitch offset under 5.3 Hz,
+  for a moment only (measured worst 8 Hz, on the half-length glide right after locking in).
+- **DC and drift below 3 Hz** are kept out of the rotation and added back unchanged.
+- **Locking in and letting go.** When it starts, it crossfades to the rotation at the angle that
+  sounds like the bass as it was, then glides. When it stops, it glides back to that angle first,
+  then crossfades out.
+
+## LEARN
+LEARN switches AUTO off, so the bass is untouched while it listens. It then reads the next 8 kicks
+and shows where the bass already is:
+- **IN PHASE %**: the share of the possible low-end gain already there.
+- **Low end lost on the kicks**, in dB vs the best angle.
+- **How far the bass is turned**, and how much that varies from hit to hit.
+- **A verdict:** ALREADY LINED UP (under 0.5 dB lost), SOME LOSS (0.5-1.5 dB) or BIG LOSS (more than 1.5 dB).
+
+FIX turns AUTO on, and the display then shows BEFORE / NOW. The learned result is saved with the session.
+
+## NO KICK
+With no kick on the sidechain (or the kick silent for 2 s), AUTO off, or AMOUNT at 0, the bass
+passes through bit-for-bit untouched, delayed only by the latency.
 
 ## Routing
 - **Logic:** AutoPhase on the bass channel -> plugin header "Side Chain" -> pick the kick track.
@@ -15,31 +40,29 @@ Kick-and-bass sidechain tool. Goes on the **bass**; the **kick** goes into its s
 - **FL Studio:** route the kick mixer track to the bass mixer track as "Sidechain to this track",
   then in AutoPhase's wrapper set its sidechain input to that route.
 
-Latency is 240 ms; every DAW compensates it automatically (don't use it while recording).
-
-## The display
-One Rate cycle after the kick: kick on top, bass underneath (grey = before the duck, cyan = as
-heard), the duck curve over it with a playhead. Drag a point; drag a line to move a whole level or
-step; drag the small circle in a line to bend it; double-click to add/remove a point. QUANTIZE
-snaps to 1/16. SHAPE has 13 built-in shapes; SAVE stores yours (~/Library/Application Support/
-99Hertz/AutoPhase/Shapes).
+The latency is 350 ms, and every DAW compensates for it automatically. Don't use AutoPhase while recording.
 
 ## Controls
-- **Rate** 1/16 - 1 bar (host tempo). **Trigger** - how quiet a kick can be (vs. the loudest recent one).
-- **Duck:** Full / Sub / Band, Depth, Click, Split (Sub) or Low + High (Band).
-- **Phase:** On, Auto / Manual, Focus (which frequencies get lined up) or Angle, Kick Length (how much
-  of each kick is lined up, and the shortest gap between kicks).
-- **Space:** On, Amount (max cut).
+- **Status** (top right): KICK IN: SIDE CHAIN, or NO KICK.
+- **Display:** the latest hit in the low end. The kick is amber, the bass before is grey and the
+  bass after is cyan, with the match before -> after.
+- **LEARN / FIX:** see above.
+- **AUTO:** on/off.
+- **AMOUNT:** 0-100 %, from the bass as it was to fully lined up.
+- **Readout** (display header): how far the bass was turned on the latest hit, and how much the low end gained.
 
 ## Build / test
     cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
     cmake --build build --target AutoPhase_AU AutoPhase_VST3
     build/AutoPhaseDiag_artefacts/Release/AutoPhaseDiag            # self-test, exit 0 = pass
+    build/AutoPhaseDiag_artefacts/Release/AutoPhaseDiag --only clicks
+        # groups: lock amount level clicks pass latency flat alloc state blocks waves detect learn cpu
     build/AutoPhaseDiag_artefacts/Release/AutoPhaseDiag --kick kick.wav --bass bass.wav --out dir
-                                                                    # your own stems + per-hit phase report
-    build/AutoPhaseDiag_artefacts/Release/AutoPhaseDiag --only duck # one test group (lock, lockduck, held,
-                                                                    # hidden, duck, space, flat, blocks, cpu)
+        # your own stems: per-hit report + level-matched A/B files
+    build/AutoPhaseDiag_artefacts/Release/AutoPhaseDiag --packbench list.txt
+        # lines "bass <path>" / "kick <path>": every bass x kick x 3 patterns + synthetic subs/808s
     tools/ui_snapshot.sh                                            # UI PNGs -> build/ui_snapshots
 
 `analysis/` holds the Python design work: the reference model (`sim.py`, `sim2.py`) and the
 90-degree allpass designs (`design_hilbert_digital.py` generates `Source/DSP/QuadratureTables.h`).
+The 0.3 duck + space version is in git history (commit 04df44d).

@@ -2,11 +2,11 @@ cmake_minimum_required(VERSION 3.22)
 
 set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "Build universal macOS binaries")
 
-project(AutoPhase VERSION 0.1.0 LANGUAGES C CXX)
+project(AutoPhase VERSION 0.4.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_OSX_DEPLOYMENT_TARGET "10.15" CACHE STRING "Minimum macOS version")
+set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")
 
 option(AUTOPHASE_BUILD_STANDALONE "Build the standalone app" ON)
 
@@ -56,9 +56,7 @@ juce_generate_juce_header(AutoPhase)
 target_sources(AutoPhase PRIVATE
     Source/PluginProcessor.cpp
     Source/PluginEditor.cpp
-    Source/UI/CurveEditor.cpp
     Source/DSP/Engine.cpp
-    Source/DSP/DuckCurve.cpp
 )
 
 target_include_directories(AutoPhase PRIVATE Source)
@@ -89,7 +87,6 @@ target_sources(AutoPhaseDiag PRIVATE
     Source/Diagnostic/DiagMain.cpp
     Source/PluginProcessor.cpp
     Source/DSP/Engine.cpp
-    Source/DSP/DuckCurve.cpp
 )
 
 target_include_directories(AutoPhaseDiag PRIVATE Source)
@@ -123,9 +120,7 @@ target_sources(AutoPhaseUISnapshot PRIVATE
     Source/Diagnostic/UISnapshotMain.cpp
     Source/PluginProcessor.cpp
     Source/PluginEditor.cpp
-    Source/UI/CurveEditor.cpp
     Source/DSP/Engine.cpp
-    Source/DSP/DuckCurve.cpp
 )
 
 target_include_directories(AutoPhaseUISnapshot PRIVATE Source)

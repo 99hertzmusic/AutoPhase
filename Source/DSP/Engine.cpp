@@ -21,8 +21,7 @@ float wrapPi(float x)
     return x - juce::MathConstants<float>::pi;
 }
 
-constexpr float kClosedGain = 0.03f;   // duck counts as "closed" (bass inaudible) below this
-constexpr float kBellQ = 4.0f;
+constexpr float kQuietRatio = 0.03f;   // a stretch this far below the bass's level (-15 dB) counts as quiet
 }
 
 void Engine::prepare(double sampleRate, int numChannels)
@@ -30,10 +29,11 @@ void Engine::prepare(double sampleRate, int numChannels)
     sr = sampleRate;
     numCh = juce::jlimit(1, 2, numChannels);
 
-    maxWindow   = (int) std::ceil(kMaxWindowMs * 0.001 * sr);
-    glideMaxLen = (int) std::ceil(kGlideMs * 0.001 * sr);
-    latency     = maxWindow + glideMaxLen;
-    delayLen    = latency + 1;
+    maxWindow = (int) std::ceil(kMaxWindowMs * 0.001 * sr);
+    slowMax   = (int) std::ceil(kSlowGlideMs * 0.001 * sr);
+    quickLen  = juce::jmax(2, (int) std::round(kQuickGlideMs * 0.001 * sr));
+    latency   = maxWindow + slowMax;
+    delayLen  = latency + 1;
 
     const auto& table = tableFor(sr);
     ch.assign((size_t) numCh, Channel {});
@@ -43,17 +43,23 @@ void Engine::prepare(double sampleRate, int numChannels)
         c.dI.assign((size_t) delayLen, 0.0f);
         c.dQ.assign((size_t) delayLen, 0.0f);
         c.dDry.assign((size_t) delayLen, 0.0f);
+        c.dLo.assign((size_t) delayLen, 0.0f);
+        // 4th-order Butterworth low-pass at kSubsonicHz (double precision: very low cutoff)
+        auto design = [this] (Biquad& b, double q)
+        {
+            const double w = 2.0 * juce::MathConstants<double>::pi * kSubsonicHz / sr, cs = std::cos(w), al = std::sin(w) / (2.0 * q), a0 = 1.0 + al;
+            b.b0 = (1.0 - cs) / 2.0 / a0; b.b1 = (1.0 - cs) / a0; b.b2 = b.b0; b.a1 = -2.0 * cs / a0; b.a2 = (1.0 - al) / a0;
+        };
+        design(c.lo1, 0.5411961); design(c.lo2, 1.3065630);
     }
 
     const juce::dsp::ProcessSpec spec { sr, 512u, 4u };
     focus.setType(juce::dsp::LinkwitzRileyFilterType::lowpass);
-    scopeFilter.setType(juce::dsp::LinkwitzRileyFilterType::lowpass);
-    bandAllpass.setType(juce::dsp::LinkwitzRileyFilterType::allpass);
-    for (auto* f : { &focus, &splitA, &splitB, &bandAllpass, &scopeFilter, &anSplit }) f->prepare(spec);
+    focus.prepare(spec);
 
     int histSize = nextPow2(latency + maxWindow + 64);
     histMask = histSize - 1;
-    for (auto* v : { &hKick, &hI, &hQ, &hDry, &hIu, &hQu, &hDryu, &hKickRaw, &hBassRaw }) v->assign((size_t) histSize, 0.0f);
+    for (auto* v : { &hKick, &hI, &hQ, &hDry, &hKickRaw, &hBassSq }) v->assign((size_t) histSize, 0.0f);
 
     shortLen = (int) std::round(0.005 * sr);
     riseLag  = (int) std::round(0.010 * sr);
@@ -62,25 +68,10 @@ void Engine::prepare(double sampleRate, int numChannels)
     sqHist.assign((size_t) sqMask + 1, 0.0f);
     e5Hist.assign((size_t) e5Mask + 1, 0.0f);
     minE5 = (float) shortLen * 1e-7f;   // ~-70 dBFS: silence and noise floors never count as a kick
-    msK.assign((size_t) nextPow2((int) std::ceil(latency / (0.001 * sr)) + kTailLookMs + 64), 0.0f);
-    msKMask = (int) msK.size() - 1;
-    tailAtk = (float) (1.0 - std::exp(-1.0 / (0.001 * sr)));
-    tailRel = (float) (1.0 - std::exp(-1.0 / (0.008 * sr)));
-
-    // Space analysis runs at ~48 kHz whatever the session rate (it only looks below 1 kHz).
-    fftDecim = juce::jmax(1, (int) std::round(sr / 48000.0));
-    fftSize  = nextPow2(maxWindow / fftDecim + 1);
-    int order = 0; while ((1 << order) < fftSize) ++order;
-    fft = std::make_unique<juce::dsp::FFT>(order);
-    fftK.assign((size_t) fftSize * 2, 0.0f);
-    fftB.assign((size_t) fftSize * 2, 0.0f);
+    msLen = juce::jmax(1, (int) std::round(0.001 * sr));
 
     peakDecay  = (float) std::exp(-1.0 / (3.0 * sr));
-    lockStep   = (float) (1.0 / (0.020 * sr));
     kickEnvRel = (float) std::exp(-1.0 / (0.150 * sr));
-    envRel     = (float) std::exp(-1.0 / (0.040 * sr));
-    manualCoef = (float) (1.0 - std::exp(-1.0 / (0.050 * sr)));
-    msLen      = juce::jmax(1, (int) std::round(0.001 * sr));
 
     setSettings(set);
     reset();
@@ -88,7 +79,7 @@ void Engine::prepare(double sampleRate, int numChannels)
 
 void Engine::reset()
 {
-    for (auto* f : { &focus, &splitA, &splitB, &bandAllpass, &scopeFilter, &anSplit }) f->reset();
+    focus.reset();
     for (auto& c : ch)
     {
         for (auto* chain : { &c.chI, &c.chQ })
@@ -96,98 +87,39 @@ void Engine::reset()
         std::fill(c.dI.begin(), c.dI.end(), 0.0f);
         std::fill(c.dQ.begin(), c.dQ.end(), 0.0f);
         std::fill(c.dDry.begin(), c.dDry.end(), 0.0f);
-        for (auto& b : c.bells) b = Biquad {};
+        std::fill(c.dLo.begin(), c.dLo.end(), 0.0f);
+        c.lo1.z1 = c.lo1.z2 = c.lo2.z1 = c.lo2.z2 = 0.0;
     }
-    for (auto* v : { &hKick, &hI, &hQ, &hDry, &hIu, &hQu, &hDryu, &hKickRaw, &hBassRaw, &sqHist, &e5Hist })
+    for (auto* v : { &hKick, &hI, &hQ, &hDry, &hKickRaw, &hBassSq, &sqHist, &e5Hist })
         std::fill(v->begin(), v->end(), 0.0f);
     delayPos = 0;
-    e5Sum = 0.0; peak = 1e-12f; kickEnv = kickEnvOut = 0.0f;
+    e5Sum = 0.0; peak = 1e-12f; kickEnv = 0.0f;
     msMax.fill(0.0f); msPos = msFill = 0; msCur = pastMax = 0.0f;
-    std::fill(msK.begin(), msK.end(), 0.0f); msBlock = 0; tailBlock = -1;
-    msKCur = tailMax = tailEnv = 0.0f; curEnvPeak = 1e-9f;
-    sampleIndex = 0; lastOnset = -(1ll << 40);
+    sampleIndex = 0; lastOnset = lastHitEnd = -(1ll << 40); lastKickSample = -(1ll << 40);
     hitHead = hitCount = 0;
-    cur = g0 = g1 = lastAutoTarget = 0.0f; glidePos = 1 << 30;
-    lock = set.phaseOn ? 1.0f : 0.0f;
-    cycleStart = -(1ll << 40); duckGain = 1.0f; fadeStart = fadeEnd = -1; lastBin = -1; curEnvLen = 0;
-    bellF.fill(100.0f); bellD.fill(0.0f); bellGainNow.fill(0.0f); hitKickPeak = 1e-6f;
+    cur = g0 = g1 = held = 0.0f; glidePos = 1 << 30;
+    lock = lockTarget = 0.0f; lockStep = 0.0f; lockArmed = false; fadeWait = 0; lastAsWas = 0.0f;
+    movesMade = movesQuick = movesSlow = movesSkipped = 0;
+    aN = aPos = 0; afterCount.store(0);
+    kickPresent.store(false); uiLock.store(0.0f);
 }
 
 void Engine::setSettings(const Settings& s)
 {
     set = s;
     focus.setCutoffFrequency(juce::jlimit(30.0f, 400.0f, s.focusHz));
-    scopeFilter.setCutoffFrequency(juce::jlimit(30.0f, 400.0f, s.focusHz));
-    window   = juce::jlimit(1, maxWindow, (int) std::round(s.windowMs * 0.001 * sr));
-    thresh   = std::pow(10.0f, s.sensitivityDb / 10.0f);
-    cycleLen = juce::jmax(16, (int) std::round(s.cycleSeconds * sr));
-    clickLen = juce::jlimit(0, (int) (kMaxClickMs * 0.001 * sr), (int) std::round(s.clickMs * 0.001 * sr));
-
-    if (s.target == DuckTarget::sub)
-    {
-        splitA.setCutoffFrequency(juce::jlimit(20.0f, 1000.0f, s.splitHz));
-        anSplit.setCutoffFrequency(juce::jlimit(20.0f, 1000.0f, s.splitHz));
-    }
-    else if (s.target == DuckTarget::band)
-    {
-        float lo = juce::jlimit(20.0f, 2000.0f, s.bandLoHz);
-        float hi = juce::jlimit(lo * 1.05f, 4000.0f, s.bandHiHz);
-        splitA.setCutoffFrequency(hi);
-        splitB.setCutoffFrequency(lo);
-        bandAllpass.setCutoffFrequency(lo);
-    }
-}
-
-float Engine::duckGainAt(const float* lut, int j) const
-{
-    if (j < 0) return 1.0f;
-    float shape = CurveLUT::lookup(lut, juce::jmin(1.0f, (float) j / (float) cycleLen));
-    return 1.0f - set.duckDepth * (1.0f - shape);
-}
-
-// Auto duck: 1 - depth * (how much of the kick's low end is still to come). Held fully down until
-// the kick's body has peaked, then the bass rises as the kick decays; after the envelope it
-// finishes coming back over 20 ms.
-float Engine::autoGainAt(const std::array<float, kEnvPoints>& env, int envLen, int j) const
-{
-    if (j < 0 || envLen <= 0) return 1.0f;
-    float pos = (float) j / (float) msLen, e;
-    int m = (int) pos;
-    if (m + 1 < envLen) e = env[(size_t) m] + (env[(size_t) m + 1] - env[(size_t) m]) * (pos - (float) m);
-    else e = env[(size_t) envLen - 1] * juce::jmax(0.0f, 1.0f - (pos - (float) (envLen - 1)) / 20.0f);
-    return 1.0f - set.duckDepth * e;
-}
-
-// The kick's focused (low) end in 1 ms blocks; the envelope at each step is the loudest block
-// from there on, over the hit's peak - so it's 1 until the body has peaked, then follows its
-// decay with none of the ripple a follower would get from a 50 Hz wave.
-void Engine::computeEnvelope(Hit& h)
-{
-    const int n = juce::jmin(kEnvPoints, window / msLen);
-    float pk = 1e-9f;
-    for (int m = 0; m < n; ++m)
-    {
-        float b = 0.0f;
-        for (int i = 0; i < msLen; ++i) b = juce::jmax(b, std::abs(readHist(hKick, h.onset + (long long) m * msLen + i)));
-        h.env[(size_t) m] = b;
-        pk = juce::jmax(pk, b);
-    }
-    float run = 0.0f;
-    for (int m = n - 1; m >= 0; --m) { run = juce::jmax(run, h.env[(size_t) m]); h.env[(size_t) m] = run / pk; }
-    h.envPeak = pk;
-    h.envLen = n;
+    window = juce::jlimit(1, maxWindow, (int) std::round(s.windowMs * 0.001 * sr));
+    thresh = std::pow(10.0f, s.sensitivityDb / 10.0f);
 }
 
 // The detector fires a few ms into the hit (5 ms energy window, focus filter delay). Walk back
-// through the raw kick to its first sample, so the duck lands exactly on it.
+// through the raw kick to its first sample, so the angle is in place exactly when the kick starts.
 long long Engine::refineOnset(long long n) const
 {
     const int span = (int) std::round(0.015 * sr);
     float pk = 0.0f;
     for (long long t = n - span; t <= n; ++t) pk = juce::jmax(pk, std::abs(readHist(hKickRaw, t)));
     if (pk <= 0.0f) return n;
-    // The onset is just after the last quiet stretch (1 ms below 2% of this hit's level) before the
-    // detection point. A stretch, not a sample: a kick crosses zero many times inside the hit.
     const int quiet = juce::jmax(2, (int) std::round(0.001 * sr));
     long long onset = n - span;
     for (long long t = n; t >= n - span; --t)
@@ -201,67 +133,137 @@ long long Engine::refineOnset(long long n) const
 
 void Engine::computeHit(Hit& h)
 {
-    const float* lut = curve.get();
-    computeEnvelope(h);
-    double c0 = 0, c1 = 0, cd = 0, ek = 0, eb = 0;
-    float kp = 1e-6f;
+    // Low-end sum over the kick window: kick . bass rotated by t = c0 cos t + c1 sin t.
+    double c0 = 0, c1 = 0, cd = 0, ek = 0, eb = 0, ed = 0, dI = 0, dQ = 0;
     for (int j = 1; j <= window; ++j)
     {
         long long t = h.onset + j;
-        double w = hitGainAt(lut, h, j);   // the bass is only heard as much as the duck lets it through
-        double k = readHist(hKick, t), I = heard(hI, hIu, t, w), Q = heard(hQ, hQu, t, w);
-        c0 += k * I;  c1 += k * Q;  cd += k * heard(hDry, hDryu, t, w);
-        ek += k * k;  eb += 0.5 * (I * I + Q * Q);
-        kp = juce::jmax(kp, std::abs(readHist(hKickRaw, t)));
+        double k = readHist(hKick, t), I = readHist(hI, t), Q = readHist(hQ, t), d = readHist(hDry, t);
+        c0 += k * I;  c1 += k * Q;  cd += k * d;
+        ek += k * k;  eb += 0.5 * (I * I + Q * Q);  ed += d * d;
+        dI += d * I;  dQ += d * Q;   // which angle sounds like the bass as it was (for AMOUNT)
     }
-    h.kickPeak = kp;
 
-    double mag = std::sqrt(c0 * c0 + c1 * c1);
-    bool informative = ek > 1e-12 && eb > 1e-14 && mag > 1e-9 * std::sqrt(ek * eb);
-    h.target = informative ? (float) std::atan2(c1, c0) : lastAutoTarget;   // nothing heard: keep the angle
-    h.gainDb = 0.0f;
+    const double mag = std::sqrt(c0 * c0 + c1 * c1);
+    const bool informative = ek > 1e-12 && eb > 1e-14 && mag > 1e-9 * std::sqrt(ek * eb);
+    auto energyAt = [&] (double a) { return ek + eb + 2.0 * (c0 * std::cos(a) + c1 * std::sin(a)); };
+    const double dryE = ek + ed + 2.0 * cd;
+
+    const bool locked = lock > 0.999f && lockTarget > 0.5f;
+    h.prevHeld = held;
+    h.hasAsWas = (dI * dI + dQ * dQ) > 1e-18;
+    if (h.hasAsWas) h.asWas = (float) std::atan2(dQ, dI);
+    float target = held;
+    h.move = false;
     if (informative)
     {
-        lastAutoTarget = h.target;
-        double best = ek + eb + 2.0 * mag, dry = ek + eb + 2.0 * cd;
-        h.gainDb = (float) (10.0 * std::log10(best / juce::jmax(dry, 1e-6 * best)));
+        const float ideal = (float) std::atan2(c1, c0);
+        const float asWas = h.hasAsWas ? h.asWas : ideal;
+        const float want = wrapPi(asWas + set.amount * wrapPi(ideal - asWas));
+        if (! locked)
+            { target = want; h.move = true; }                // locking in: hidden by the fade
+        else if ((h.gainOverHeldDb = (float) (10.0 * std::log10(juce::jmax(1e-30, energyAt(want)) / juce::jmax(1e-30, energyAt(held))))) >= kMinMoveDb)
+            { target = want; h.move = true; }
+        else
+            ++movesSkipped;
     }
+    h.target = target;
+    held = target;
 
-    // Move the angle inside the duck when it's closed long enough, else glide in before the hit.
-    // (The auto duck at part depth never fully closes: its quietest stretch counts instead.)
-    int closed = 0;
-    const int maxClosed = (int) (0.020 * sr);
-    const float quiet = set.autoDuck ? juce::jmax(kClosedGain, 1.0f - 0.9f * set.duckDepth) : kClosedGain;
-    while (closed < maxClosed && hitGainAt(lut, h, closed) < quiet) ++closed;
-    if (closed >= (int) (0.002 * sr))
+    // Where to move: the quietest 10 ms of the bass between the last hit and this one, if it's quiet
+    // enough; else a slow glide over that whole gap, ending as the kick starts.
+    const long long spanStart = juce::jmax(h.onset - (long long) slowMax, h.glideStart /* = previous hit's end */);
+    const int spanLen = (int) juce::jmax(0ll, h.onset - spanStart);
+    double hitMean = 0;
+    for (int j = 1; j <= window; ++j) hitMean += readHist(hBassSq, h.onset + j);
+    hitMean /= window;
+    long long quietAt = -1;
+    if (spanLen >= quickLen)
     {
-        h.glideStart = h.onset;
-        h.glideLen   = juce::jmin(closed, (int) (0.010 * sr));
+        double run = 0, best = 1e30;
+        for (int j = 0; j < quickLen; ++j) run += readHist(hBassSq, spanStart + j);
+        for (long long s = spanStart;; ++s)
+        {
+            if (run < best) { best = run; quietAt = s; }
+            if (s + quickLen >= h.onset) break;
+            run += readHist(hBassSq, s + quickLen) - readHist(hBassSq, s);
+        }
+        if (best / quickLen > kQuietRatio * juce::jmax(hitMean, 1e-12)) quietAt = -1;
     }
+    const int minLoud = (int) std::round(kMinLoudGlideMs * 0.001 * sr);
+    if (quietAt >= 0)
+        { h.glideStart = quietAt; h.glideLen = quickLen; if (h.move) ++movesQuick; }
     else
     {
-        h.glideStart = h.onset - glideMaxLen;
-        h.glideLen   = glideMaxLen;
+        // No quiet spot: glide over the whole gap. A gap too short for a slow glide (hits back to
+        // back) only moves for a big gain, over kMinLoudGlideMs reaching back into the last hit's tail.
+        if (spanLen < minLoud && h.move && locked && h.gainOverHeldDb < kBigGainDb)
+            { h.move = false; target = h.target = held = h.prevHeld; ++movesSkipped; }
+        h.glideLen = juce::jmax(spanLen, minLoud);
+        h.glideStart = h.onset - h.glideLen;
+        if (h.move) ++movesSlow;
     }
+    if (h.move) ++movesMade;
 
-    chooseBells(h);
+    // LEARN / after-FIX scores, from the bass as it came in (dryE) and as AUTO holds it.
+    const double bestE = ek + eb + 2.0 * mag, worstE = juce::jmax(0.0, ek + eb - 2.0 * mag);
+    if (informative && bestE - worstE > 1e-9 * bestE)
+    {
+        // score = share of the low-end swing already won, summed over hits. The swing counts as at
+        // least 3 dB, so a hit where the angle can barely change anything reads as fine, not 0 %.
+        const double swing = juce::jmax(bestE - worstE, 0.5 * bestE);
+        auto scoreOf = [&] (double e) { return juce::jlimit(0.0, swing, swing - (bestE - e)); };
+        auto lossOf  = [&] (double e) { return juce::jmin(0.0, 10.0 * std::log10(juce::jmax(1e-30, e) / bestE)); };
+        if (learnState.load(std::memory_order_relaxed) == learnRunning && lN < kLearnHits)
+        {
+            const double loss = lossOf(dryE);
+            const float ideal = (float) std::atan2(c1, c0);
+            const float off = h.hasAsWas ? wrapPi(h.asWas - ideal) : 0.0f;
+            lScore += scoreOf(dryE); lRange += swing; lLoss += loss; lWorst = juce::jmin(lWorst, loss);
+            const double w = bestE - worstE;   // hits where the angle matters set the typical offset
+            lCos += w * std::cos(off); lSin += w * std::sin(off); lW += w;
+            ++lN;
+            learnCount.store(lN);
+            if (lN == kLearnHits)
+            {
+                const double R = juce::jlimit(1e-9, 1.0, std::sqrt(lCos * lCos + lSin * lSin) / juce::jmax(1e-30, lW));
+                learnScore.store((float) (100.0 * lScore / juce::jmax(1e-30, lRange)));
+                learnLossDb.store((float) (lLoss / lN));
+                learnWorstDb.store((float) lWorst);
+                learnOffsetDeg.store(juce::radiansToDegrees((float) std::atan2(lSin, lCos)));
+                learnSpreadDeg.store(juce::radiansToDegrees((float) std::sqrt(-2.0 * std::log(R))));   // circular std
+                learnState.store(learnDone);
+            }
+        }
+        if (locked)
+        {
+            aScore[(size_t) aPos] = (float) scoreOf(energyAt(h.target));
+            aRange[(size_t) aPos] = (float) swing;
+            aLoss[(size_t) aPos]  = (float) lossOf(energyAt(h.target));
+            aPos = (aPos + 1) % kLearnHits;
+            aN = juce::jmin(aN + 1, kLearnHits);
+            double sc = 0, rg = 0; float lo = 0;
+            for (int i = 0; i < aN; ++i) { sc += aScore[(size_t) i]; rg += aRange[(size_t) i]; lo += aLoss[(size_t) i]; }
+            afterScore.store((float) (100.0 * sc / juce::jmax(1e-30, rg)));
+            afterLossDb.store(lo / (float) aN);
+            afterCount.store(aN);
+        }
+    }
+    h.gainDb = informative ? (float) (10.0 * std::log10(juce::jmax(1e-30, energyAt(h.target)) / juce::jmax(1e-30 * energyAt(h.target), dryE)))
+                           : 0.0f;
     h.computed = true;
 }
 
-// WAVES: what the hit sounds like in the focus band. Read at the hit's onset on the output side;
-// the history still holds the whole window then (it is sized latency + max window).
-void Engine::publishWaves(const Hit& h, float angle)
+// WAVES: the hit in the focus band, read at its onset on the output side (the history still holds
+// the whole window then).
+void Engine::publishWaves(const Hit& h, float angle, float lk)
 {
-    const float* lut = curve.get();
-    const float cs = std::cos(angle), sn = std::sin(angle), lk = set.phaseOn ? 1.0f : 0.0f;
-    // Both scored against the same bass level (the I/Q average, which no rotation changes), so
-    // the number moves only with how the waves line up - the same sum computeHit maximises.
+    const float cs = std::cos(angle), sn = std::sin(angle);
     double kb = 0, ka = 0, kk = 0, bb = 0;
     for (int j = 1; j <= window; ++j)
     {
         long long t = h.onset + j;
-        double w = hitGainAt(lut, h, j), k = readHist(hKick, t), d = heard(hDry, hDryu, t, w);
-        double I = heard(hI, hIu, t, w), Q = heard(hQ, hQu, t, w);
+        double k = readHist(hKick, t), d = readHist(hDry, t), I = readHist(hI, t), Q = readHist(hQ, t);
         kb += k * d;  ka += k * (d + lk * (cs * I + sn * Q - d));
         kk += k * k;  bb += 0.5 * (I * I + Q * Q);
     }
@@ -273,99 +275,13 @@ void Engine::publishWaves(const Hit& h, float angle)
     {
         int j = 1 + (int) ((long long) i * (window - 1) / (kWavePoints - 1));
         long long t = h.onset + j;
-        float d = (float) heard(hDry, hDryu, t, 1.0);
+        float d = readHist(hDry, t);
         wvKick[(size_t) i].store(readHist(hKick, t));
         wvBefore[(size_t) i].store(d);
-        wvAfter[(size_t) i].store(d + lk * ((float) (cs * heard(hI, hIu, t, 1.0) + sn * heard(hQ, hQu, t, 1.0)) - d));
-        wvDuck[(size_t) i].store(hitGainAt(lut, h, j));
+        wvAfter[(size_t) i].store(d + lk * (cs * readHist(hI, t) + sn * readHist(hQ, t) - d));
     }
     wvMs.store((float) (1000.0 * window / sr));
     wvVersion.fetch_add(1, std::memory_order_release);
-}
-
-// SPACE: compare what the kick and the (ducked) bass put into the same window, and cut the bass
-// where both are strong. Score = how close each is to its own loudest point; best three peaks.
-void Engine::chooseBells(Hit& h)
-{
-    h.freq.fill(100.0f);
-    h.depth.fill(0.0f);
-    const float* lut = curve.get();
-
-    std::fill(fftK.begin(), fftK.end(), 0.0f);
-    std::fill(fftB.begin(), fftB.end(), 0.0f);
-    const int m = juce::jmin(fftSize, window / fftDecim);
-    if (m < 64) return;
-    double ek = 0, eb = 0;
-    for (int i = 0; i < m; ++i)
-    {
-        int j = 1 + i * fftDecim;
-        long long t = h.onset + j;
-        float hann = 0.5f - 0.5f * std::cos(juce::MathConstants<float>::twoPi * (float) i / (float) (m - 1));
-        float k = readHist(hKickRaw, t), b = readHist(hBassRaw, t) * hitGainAt(lut, h, j);
-        fftK[(size_t) i] = k * hann;  fftB[(size_t) i] = b * hann;
-        ek += (double) k * k;  eb += (double) b * b;
-    }
-    if (ek < 1e-9 || eb < 1e-9) return;
-
-    fft->performFrequencyOnlyForwardTransform(fftK.data(), true);
-    fft->performFrequencyOnlyForwardTransform(fftB.data(), true);
-
-    const double binHz = sr / fftDecim / fftSize;
-    const int b0 = juce::jmax(1, (int) std::ceil(30.0 / binHz)), b1 = juce::jmin(fftSize / 2 - 2, (int) (1000.0 / binHz));
-    if (b1 <= b0 + 2) return;
-    float kMax = 1e-20f, bMax = 1e-20f;
-    for (int b = b0; b <= b1; ++b) { kMax = juce::jmax(kMax, fftK[(size_t) b]); bMax = juce::jmax(bMax, fftB[(size_t) b]); }
-    auto score = [&] (int b)
-    {
-        float kd = 20.0f * std::log10(fftK[(size_t) b] / kMax + 1e-9f);
-        float bd = 20.0f * std::log10(fftB[(size_t) b] / bMax + 1e-9f);
-        return juce::jmin(kd, bd);
-    };
-
-    struct Peak { float hz, s; };
-    std::vector<Peak> peaks;
-    for (int b = b0 + 1; b < b1; ++b)
-    {
-        float s = score(b);
-        if (s > -24.0f && s >= score(b - 1) && s > score(b + 1)) peaks.push_back({ (float) (b * binHz), s });
-    }
-    std::sort(peaks.begin(), peaks.end(), [] (const Peak& a, const Peak& b) { return a.s > b.s; });
-
-    int n = 0;
-    for (auto& p : peaks)
-    {
-        bool clear = true;
-        for (int i = 0; i < n; ++i)
-            if (std::abs(std::log2(p.hz / h.freq[(size_t) i])) < 1.0f / 3.0f) clear = false;
-        if (! clear) continue;
-        h.freq[(size_t) n]  = p.hz;
-        h.depth[(size_t) n] = (p.s + 24.0f) / 24.0f;
-        if (++n == kMaxBells) break;
-    }
-}
-
-void Engine::updateBellCoeffs(float envNorm)
-{
-    for (int i = 0; i < kMaxBells; ++i)
-    {
-        float gainDb = set.spaceOn ? -set.spaceDb * bellD[(size_t) i] * envNorm : 0.0f;
-        if (std::abs(gainDb - bellGainNow[(size_t) i]) < 0.05f) continue;
-        bellGainNow[(size_t) i] = gainDb;
-
-        double A = std::pow(10.0, gainDb / 40.0);
-        double w0 = juce::MathConstants<double>::twoPi * juce::jlimit(20.0, 0.45 * sr, (double) bellF[(size_t) i]) / sr;
-        double alpha = std::sin(w0) / (2.0 * kBellQ), cs = std::cos(w0);
-        double a0 = 1.0 + alpha / A;
-        for (auto& c : ch)
-        {
-            auto& bq = c.bells[(size_t) i];
-            bq.b0 = (float) ((1.0 + alpha * A) / a0);
-            bq.b1 = (float) (-2.0 * cs / a0);
-            bq.b2 = (float) ((1.0 - alpha * A) / a0);
-            bq.a1 = (float) (-2.0 * cs / a0);
-            bq.a2 = (float) ((1.0 - alpha / A) / a0);
-        }
-    }
 }
 
 void Engine::process(juce::AudioBuffer<float>& bass, const float* kick, int numSamples)
@@ -373,9 +289,16 @@ void Engine::process(juce::AudioBuffer<float>& bass, const float* kick, int numS
     const int nc = juce::jmin(numCh, bass.getNumChannels());
     float* data[2] = { bass.getWritePointer(0), bass.getWritePointer(nc > 1 ? 1 : 0) };
     const float midScale = 1.0f / (float) nc;
-    const float* lut = curve.get();
-    const float lockTarget = set.phaseOn ? 1.0f : 0.0f;
-    const int scopeEvery = juce::jmax(1, (int) std::round(sr / 12000.0));
+    const bool forced = ! std::isnan(forcedAngle);
+    const long long noKickLen = (long long) (kNoKickSeconds * sr);
+
+    if (learnRequest.exchange(false))
+    {
+        lN = 0; lScore = lRange = lLoss = lWorst = lCos = lSin = lW = 0.0;
+        aN = aPos = 0;
+        learnCount.store(0); afterCount.store(0);
+        learnState.store(learnRunning);
+    }
 
     for (int n = 0; n < numSamples; ++n)
     {
@@ -385,7 +308,10 @@ void Engine::process(juce::AudioBuffer<float>& bass, const float* kick, int numS
         {
             auto& st = ch[(size_t) c];
             float x = data[c][n];
-            float I = (float) st.chI.process(x), Q = (float) st.chQ.process(x);
+            const double lo = st.lo2.process(st.lo1.process(x));
+            const double hi = (double) x - lo;
+            float I = (float) st.chI.process(hi), Q = (float) st.chQ.process(hi);
+            st.dLo[(size_t) delayPos] = (float) lo;
             st.dI[(size_t) delayPos] = I;
             st.dQ[(size_t) delayPos] = Q;
             st.dDry[(size_t) delayPos] = x;
@@ -395,25 +321,15 @@ void Engine::process(juce::AudioBuffer<float>& bass, const float* kick, int numS
         // Same filter on all four, so the focus band's own phase shift cancels out of the comparison.
         const float kf = focus.processSample(0, k);
         writeHist(hKick, kf);
-        {
-            // With SUB only the low part is ducked, so the analysis splits the same way.
-            // (BAND is analysed as if the whole bass were ducked.)
-            const float f[3] = { focus.processSample(1, mI * midScale), focus.processSample(2, mQ * midScale),
-                                 focus.processSample(3, mDry * midScale) };
-            std::vector<float>* duckPart[3] = { &hI, &hQ, &hDry };
-            std::vector<float>* passPart[3] = { &hIu, &hQu, &hDryu };
-            for (int i = 0; i < 3; ++i)
-            {
-                float lo = f[i], hi = 0.0f;
-                if (set.target == DuckTarget::sub) anSplit.processSample(i, f[i], lo, hi);
-                writeHist(*duckPart[i], lo);
-                writeHist(*passPart[i], hi);
-            }
-        }
+        writeHist(hI,   focus.processSample(1, mI * midScale));
+        writeHist(hQ,   focus.processSample(2, mQ * midScale));
+        writeHist(hDry, focus.processSample(3, mDry * midScale));
         writeHist(hKickRaw, k);
-        writeHist(hBassRaw, mDry * midScale);
+        writeHist(hBassSq, mDry * midScale * mDry * midScale);
 
         kickEnv = juce::jmax(std::abs(k), kickEnv * kickEnvRel);
+        if (std::abs(k) > 1e-4f) lastKickSample = sampleIndex;   // any kick sound above -80 dBFS
+        const bool present = kick != nullptr && sampleIndex - lastKickSample < noKickLen;
 
         // Onsets are found on the focused kick, so snares/hats on a drum bus mostly don't trigger.
         float k2 = kf * kf;
@@ -425,11 +341,8 @@ void Engine::process(juce::AudioBuffer<float>& bass, const float* kick, int numS
         e5Hist[(size_t) (sampleIndex & e5Mask)] = e5;
 
         msCur = juce::jmax(msCur, e5);
-        msKCur = juce::jmax(msKCur, std::abs(kf));
         if (++msFill >= msLen)
         {
-            msK[(size_t) (msBlock++ & msKMask)] = msKCur;
-            msKCur = 0.0f;
             msMax[(size_t) msPos] = msCur;
             msPos = (msPos + 1) % kMsRing;
             msFill = 0; msCur = 0.0f;
@@ -437,15 +350,11 @@ void Engine::process(juce::AudioBuffer<float>& bass, const float* kick, int numS
             for (int j = 11; j <= 40; ++j) pastMax = juce::jmax(pastMax, msMax[(size_t) ((msPos - j + kMsRing) % kMsRing)]);
         }
 
-        // A new kick is either a sharp rise (3x in 10 ms) that reaches within ~15 dB of the kick's
-        // level, or a retrigger over a ringing tail: 1.5x above anything in the last 10-40 ms and
-        // within 6 dB of the kick's level. Room rumble or a wobbling tail does neither.
-        // (Benchmark on 8 kicks x 4 patterns: fixes missed retriggers and false hits in tails.)
-        const bool sharpRise   = e5 > 3.0f * e5Old && e5 > juce::jmin(1.0f, 7.5f * thresh) * peak;
+        // A new kick: a sharp rise (3x in 10 ms) near the kick's level, or a retrigger over a
+        // ringing tail (1.5x above anything 10-40 ms ago, within 6 dB of the kick's level).
+        // (the 1.5x over 10-40 ms ago stops a low kick's own 5 ms energy ripple re-triggering)
+        const bool sharpRise   = e5 > 3.0f * e5Old && e5 > 1.5f * pastMax && e5 > juce::jmin(1.0f, 7.5f * thresh) * peak;
         const bool overTheTail = e5 > 1.5f * pastMax && e5 > 0.25f * peak;
-
-        // One lock per kick: a second bump inside the same kick (or a ghost note) must not restart
-        // the duck or re-rotate the bass while the first is still ringing.
         if (sampleIndex - lastOnset > window && e5 > thresh * peak && e5 > minE5
             && (sharpRise || overTheTail) && hitCount < (int) hits.size())
         {
@@ -454,10 +363,10 @@ void Engine::process(juce::AudioBuffer<float>& bass, const float* kick, int numS
             h = Hit {};
             h.onset = refineOnset(sampleIndex);
             h.computeAt = h.onset + window;
-            h.valid = true;
+            h.glideStart = lastHitEnd;          // computeHit reads it as the gap's start
+            lastHitEnd = h.onset + window;
             ++hitCount;
         }
-
         for (int i = 0; i < hitCount; ++i)
         {
             auto& h = hits[(size_t) ((hitHead + i) % (int) hits.size())];
@@ -465,20 +374,49 @@ void Engine::process(juce::AudioBuffer<float>& bass, const float* kick, int numS
         }
 
         // ================= output side (latency samples behind the input)
+        const bool armed = present && set.autoOn && set.amount > 0.001f;
+        if (! armed && lockTarget > 0.0f)
+        {
+            // Let go: glide back to the bass's own angle (slowly), then crossfade to dry in 50 ms.
+            lockTarget = 0.0f;
+            lockStep = (float) (1.0 / (0.050 * sr));
+            g0 = cur; g1 = cur + wrapPi(lastAsWas - cur);
+            glideLen = slowMax; glidePos = 0;
+            fadeWait = slowMax;
+        }
+        lockArmed = armed;
+
         const long long out = sampleIndex - latency;
         for (int i = 0; i < hitCount; ++i)
         {
             auto& h = hits[(size_t) ((hitHead + i) % (int) hits.size())];
-            if (! h.clickDone && out >= h.onset - clickLen)
-            {
-                h.clickDone = true;
-                fadeFrom = duckGain; fadeStart = out; fadeEnd = h.onset;
-                fadeTo = set.autoDuck ? (h.computed ? hitGainAt(lut, h, 0) : 1.0f - set.duckDepth) : duckGainAt(lut, 0);
-            }
             if (! h.glideDone && h.computed && out >= h.glideStart)
             {
                 h.glideDone = true;
-                if (h.computed && set.phaseAuto)
+                if (h.hasAsWas) lastAsWas = h.asWas;
+                if (lockArmed && lockTarget < 0.5f)
+                {
+                    lockTarget = 1.0f;
+                    fadeWait = 0;
+                    if (lock <= 0.0f)
+                    {
+                        // Lock in: first half crossfades to the rotation at the bass's own angle
+                        // (same low end, no dip), second half glides to the target.
+                        const int half = juce::jmax(1, h.glideLen / 2);
+                        const float from = h.hasAsWas ? h.asWas : h.target;
+                        cur = g0 = from; g1 = from + wrapPi(h.target - from);
+                        glideLen = juce::jmax(1, h.glideLen - half); glidePos = -half;
+                        lockStep = 1.0f / (float) half;
+                    }
+                    else
+                    {
+                        // Caught while letting go: glide straight on to the target and fade back up.
+                        g0 = cur; g1 = cur + wrapPi(h.target - cur);
+                        glideLen = juce::jmax(1, h.glideLen); glidePos = 0;
+                        lockStep = 1.0f / (float) glideLen;
+                    }
+                }
+                else if (h.move && lockTarget > 0.5f)
                 {
                     g0 = cur; g1 = cur + wrapPi(h.target - cur);
                     glideLen = juce::jmax(1, h.glideLen); glidePos = 0;
@@ -487,186 +425,76 @@ void Engine::process(juce::AudioBuffer<float>& bass, const float* kick, int numS
             if (! h.onsetDone && out >= h.onset)
             {
                 h.onsetDone = true;
-                cycleStart = h.onset;
-                fadeEnd = -1;
-                curEnv = h.env;
-                curEnvLen = h.computed ? h.envLen : 0;
-                curEnvPeak = h.computed ? h.envPeak : 1e-9f;
                 if (h.computed)
                 {
-                    bellF = h.freq; bellD = h.depth; hitKickPeak = h.kickPeak;
-                    for (int b = 0; b < kMaxBells; ++b)
-                        { bellFreq[(size_t) b].store(h.freq[(size_t) b]); bellDepth[(size_t) b].store(h.depth[(size_t) b]); }
-                    uiTarget.store(wrapPi(h.target));
-                    uiHitGainDb.store(h.gainDb);
+                    uiTarget.store(wrapPi(h.target - (h.hasAsWas ? h.asWas : h.target)));   // vs the bass as it was
+                    uiHitGainDb.store(lockTarget > 0.5f ? h.gainDb : 0.0f);
                 }
-                // the angle this hit will be held at
-                float angle = ! std::isnan(forcedAngle) ? forcedAngle
-                            : ! set.phaseAuto ? set.manualAngle
-                            : h.computed ? h.target : cur;
-                publishWaves(h, angle);
+                publishWaves(h, forced ? forcedAngle : h.target, forced ? 1.0f : lockTarget);
                 uiHitCount.fetch_add(1);
             }
         }
         while (hitCount > 0)
         {
             auto& h = hits[(size_t) hitHead];
-            if (! (h.clickDone && h.glideDone && h.onsetDone)) break;
+            if (! (h.glideDone && h.onsetDone)) break;
             hitHead = (hitHead + 1) % (int) hits.size();
             --hitCount;
         }
 
         // ---- rotation
-        if (! std::isnan(forcedAngle)) { cur = forcedAngle; glidePos = glideLen; }
-        else if (! set.phaseAuto)
-            cur += manualCoef * wrapPi(set.manualAngle - cur);
-        else if (glidePos < glideLen)
-        {
-            ++glidePos;
-            float t = (float) glidePos / (float) glideLen;
-            cur = g0 + (g1 - g0) * 0.5f * (1.0f - std::cos(juce::MathConstants<float>::pi * t));
-            if (glidePos == glideLen) cur = wrapPi(cur);
-        }
-        if (lock != lockTarget)
-            lock = lock < lockTarget ? juce::jmin(lockTarget, lock + lockStep) : juce::jmax(lockTarget, lock - lockStep);
-
-        // ---- duck gain: CLICK fade into the hit, then the drawn curve
-        if (fadeEnd > out && out >= fadeStart)
-        {
-            float t = (float) (out - fadeStart) / (float) juce::jmax<long long>(1, fadeEnd - fadeStart);
-            duckGain = fadeFrom + (fadeTo - fadeFrom) * t;
-        }
+        if (forced) { cur = forcedAngle; lock = 1.0f; }
         else
         {
-            long long j = out - cycleStart;
-            if (set.autoDuck)
+            if (glidePos < glideLen && ++glidePos > 0)
             {
-                // hand over 25 ms before the envelope ends: its last blocks only see to the window edge
-                if (curEnvLen > 0 && j >= 0 && j >= (long long) juce::jmax(0, curEnvLen - 1 - kTailLookMs) * msLen)
-                {
-                    // past the hit's envelope: the loudest the kick is over the next 25 ms, live
-                    const long long m0 = out / msLen;
-                    if (m0 != tailBlock)
-                    {
-                        // look ahead up to 25 ms, but not into the next detected kick (it brings its own duck)
-                        long long stop = m0 + kTailLookMs;
-                        for (int i = 0; i < hitCount; ++i)
-                        {
-                            const auto& nh = hits[(size_t) ((hitHead + i) % (int) hits.size())];
-                            if (! nh.onsetDone) stop = juce::jmin(stop, (nh.onset - clickLen) / msLen - 3);
-                        }
-                        tailBlock = m0; tailMax = 0.0f;
-                        for (long long m = m0; m <= stop; ++m) tailMax = juce::jmax(tailMax, msK[(size_t) (m & msKMask)]);
-                    }
-                    // Falls with the kick; only a real new rise (a ghost or retrigger under the tail, 25%+)
-                    // pushes it back down - a wobbling tail must not make the bass pump.
-                    const float target = juce::jmin(1.0f, tailMax / curEnvPeak);
-                    if (target > 1.25f * tailEnv + 0.02f) tailEnv += (target - tailEnv) * tailAtk;
-                    else if (target < tailEnv)           tailEnv += (target - tailEnv) * tailRel;
-                    duckGain = 1.0f - set.duckDepth * tailEnv;
-                }
-                else
-                {
-                    duckGain = autoGainAt(curEnv, curEnvLen, (int) juce::jmin<long long>(j, 1 << 30));
-                    tailEnv = set.duckDepth > 0.0f ? (1.0f - duckGain) / set.duckDepth : 0.0f;   // hand over smoothly
-                }
+                float t = (float) glidePos / (float) glideLen;
+                cur = g0 + (g1 - g0) * 0.5f * (1.0f - std::cos(juce::MathConstants<float>::pi * t));
+                if (glidePos == glideLen) cur = wrapPi(cur);
             }
-            else
-                duckGain = j > (long long) cycleLen ? duckGainAt(lut, cycleLen) : duckGainAt(lut, (int) j);
+            if (fadeWait > 0) --fadeWait;
+            else if (lock != lockTarget)
+                lock = lock < lockTarget ? juce::jmin(lockTarget, lock + lockStep) : juce::jmax(lockTarget, lock - lockStep);
         }
 
-        // ---- space: cuts ride the kick's envelope as it is heard
-        const float kOut = readHist(hKickRaw, out);
-        kickEnvOut = juce::jmax(std::abs(kOut), kickEnvOut * envRel);
-        if (++bellCounter >= 32)
-        {
-            bellCounter = 0;
-            float envNorm = juce::jlimit(0.0f, 1.0f, kickEnvOut / juce::jmax(1e-6f, hitKickPeak));
-            updateBellCoeffs(envNorm);
-            bellActive.store(set.spaceOn ? envNorm : 0.0f);
-        }
-
-        // ---- output per channel: rotate (PHASE off crossfades to dry) -> space -> duck
+        // ---- output: dry + lock * (rotated - dry). lock 0 = the bass exactly as it came in.
         const float cs = std::cos(cur), sn = std::sin(cur);
         const int rd = (delayPos + 1) % delayLen;   // oldest sample = latency samples ago
-        float midIn = 0.0f, midOut = 0.0f;
         for (int c = 0; c < nc; ++c)
         {
             auto& st = ch[(size_t) c];
-            float dry = st.dDry[(size_t) rd];
-            float y = dry + lock * (cs * st.dI[(size_t) rd] + sn * st.dQ[(size_t) rd] - dry);
-            for (auto& b : st.bells) y = b.process(y);
-            midIn += y;
-
-            switch (set.target)
-            {
-                case DuckTarget::full: y *= duckGain; break;
-                case DuckTarget::sub:
-                {
-                    float lo = 0, hi = 0;
-                    splitA.processSample(c, y, lo, hi);
-                    y = hi + duckGain * lo;
-                    break;
-                }
-                case DuckTarget::band:
-                {
-                    float lo2 = 0, hi2 = 0, lo1 = 0, band = 0;
-                    splitA.processSample(c, y, lo2, hi2);
-                    splitB.processSample(c, lo2, lo1, band);
-                    y = bandAllpass.processSample(c, hi2) + lo1 + duckGain * band;
-                    break;
-                }
-            }
-            data[c][n] = y;
-            midOut += y;
+            const float dry = st.dDry[(size_t) rd];
+            data[c][n] = lock <= 0.0f ? dry : dry + lock * (cs * st.dI[(size_t) rd] + sn * st.dQ[(size_t) rd] + st.dLo[(size_t) rd] - dry);
         }
-        midIn *= midScale; midOut *= midScale;
-
-        if (traceAngle) traceAngle->push_back(cur);
-        if (traceGain)  traceGain->push_back(duckGain);
-
-        // ---- timeline: one cycle since the last kick
-        long long j = out - cycleStart;
-        if (j >= 0 && j < cycleLen)
-        {
-            int bin = (int) (j * kTimelineBins / cycleLen);
-            if (bin != lastBin)
-            {
-                if (lastBin >= 0 && lastBin < kTimelineBins && bin > lastBin)
-                {
-                    tlKick[(size_t) lastBin].store(binKick);
-                    tlBassIn[(size_t) lastBin].store(binIn);
-                    tlBassOut[(size_t) lastBin].store(binOut);
-                }
-                binKick = binIn = binOut = 0.0f;
-                lastBin = bin;
-            }
-            binKick = juce::jmax(binKick, std::abs(kOut));
-            binIn   = juce::jmax(binIn, std::abs(midIn));
-            binOut  = juce::jmax(binOut, std::abs(midOut));
-        }
-
-        // ---- phase scope: focused kick vs focused bass as heard
-        float bassFocused = scopeFilter.processSample(0, midOut);
-        if (++scopeDecim >= scopeEvery)
-        {
-            scopeDecim = 0;
-            int w = scopeWrite.load(std::memory_order_relaxed);
-            scopeX[(size_t) w].store(readHist(hKick, out));
-            scopeY[(size_t) w].store(bassFocused);
-            scopeWrite.store((w + 1) % kScopePoints, std::memory_order_release);
-        }
+        if (traceAngle != nullptr) traceAngle->push_back(lock > 0.0f ? cur : std::numeric_limits<float>::quiet_NaN());
 
         delayPos = (delayPos + 1) % delayLen;
         ++sampleIndex;
     }
 
-    if (nc == 1 && bass.getNumChannels() > 1)
-        bass.copyFrom(1, 0, bass, 0, 0, numSamples);
+    // mono input on a stereo bus: the second channel follows the first
+    if (bass.getNumChannels() > nc)
+        for (int c = nc; c < bass.getNumChannels(); ++c) bass.copyFrom(c, 0, bass, 0, 0, numSamples);
 
-    const long long out = sampleIndex - latency;
-    tlPlayhead.store(juce::jlimit(0.0f, 1.0f, (float) (out - cycleStart) / (float) cycleLen));
     uiAngle.store(wrapPi(cur));
     uiKickLevel.store(juce::jmin(1.0f, kickEnv));
-    uiDuckGain.store(duckGain);
+    kickPresent.store(kick != nullptr && sampleIndex - lastKickSample < noKickLen);
+    uiLock.store(lock);
+}
+
+Engine::LearnResult Engine::getLearnResult() const
+{
+    LearnResult r;
+    r.score = learnScore.load(); r.lossDb = learnLossDb.load(); r.worstDb = learnWorstDb.load();
+    r.offsetDeg = learnOffsetDeg.load(); r.spreadDeg = learnSpreadDeg.load();
+    r.hits = learnState.load() == learnDone ? kLearnHits : 0;
+    return r;
+}
+
+void Engine::restoreLearnResult(const LearnResult& r)
+{
+    learnScore.store(r.score); learnLossDb.store(r.lossDb); learnWorstDb.store(r.worstDb);
+    learnOffsetDeg.store(r.offsetDeg); learnSpreadDeg.store(r.spreadDeg);
+    learnCount.store(r.hits);
+    learnState.store(r.hits > 0 ? learnDone : learnNone);
 }

@@ -140,3 +140,13 @@ shapes can't be deleted in-app (delete the .xml), no undo for curve edits.
 - Kicks whose low end swells slowly (Sam's stem takes about 70 ms to peak) keep the bass fully down until the body peaks. That's the chosen "nothing over the attack" design, which reads as a short dip in kick + bass.
 
 **Next:** Sam to listen to the A/B pairs and try v0.3.1 in Logic.
+
+## 2026-12-20 - v0.4.0: phase only (no duck), LEARN / FIX
+Sam: "AutoPhase shouldn't be a sidechain plugin? that's what AutoChain is for" -> phase only. Later: "can auto phase do a learn thing first so it tells you where it already is?" -> LEARN.
+- Removed DUCK, SPACE, the curve editor, the Advanced page, DuckCurve, CurveEditor and Meters. The 0.3 code is in commit 04df44d.
+- New way to move the angle without being heard: hysteresis of 0.25 dB; moves in a quiet spot (10 ms, at least 15 dB down); otherwise a raised-cosine glide over the gap (up to 150 ms) ending at the onset; back-to-back hits move only for 1.5 dB or more, over 40 ms. Lock-in crossfades at the bass's own angle, then glides. Let-go glides back, then fades. Latency 350 ms.
+- NO KICK, AUTO off and AMOUNT 0 are bit-exact passthrough. NO KICK = no kick sound above -80 dBFS for 2 s.
+- Sub-3 Hz split: DC was being rotated (each allpass section inverts DC), which gave -0.56 dB on a wobble loop.
+- Detector: sharpRise now also needs 1.5x over 10-40 ms ago, which stops a 40 Hz kick's own 5 ms energy ripple re-triggering.
+- LEARN: 8 kicks; score is the swing-weighted share of the best-angle gain (swing floored at 3 dB); loss dB; offset and circular spread, both weighted by swing. AFTER ring from the last 8 locked hits. Saved in state (Learn child).
+- Tests: 93/93 pass (lock, amount, level, clicks, passthrough, latency, flat, allocations, state incl. 0.3 sessions, blocks, waves, detect, learn, CPU 1.1%). Pack benchmark: 852 combos / 16,524 hits. Bugs found: readout showed radians as degrees; the readout angle was not relative to the dry bass.

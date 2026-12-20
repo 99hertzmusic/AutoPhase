@@ -98,7 +98,7 @@ void setParam(AutoPhaseAudioProcessor& p, const char* id, float value)
 }
 
 // Feed a 124 bpm kick (sidechain) + moving bass (main) through the processor, ticking the editor
-// like its 60 Hz timer would, so the dial shows real hits, dots and a rotation.
+// like its 60 Hz timer would, so the display shows real hits and a rotation.
 void runBlocks(AutoPhaseAudioProcessor& p, AutoPhaseAudioProcessorEditor& editor, double seconds, bool withKick)
 {
     constexpr double sr = 48000.0;
@@ -130,6 +130,15 @@ void runBlocks(AutoPhaseAudioProcessor& p, AutoPhaseAudioProcessorEditor& editor
 bool captureAt(AutoPhaseAudioProcessorEditor& editor, const juce::String& tag,
               const juce::File& outputDir, std::ofstream& report)
 {
+    if (auto* ap = dynamic_cast<AutoPhaseAudioProcessor*>(editor.getAudioProcessor()))
+    {
+        auto& e = ap->getEngine();
+        double num = 0, nb = 0, na = 0;
+        for (int i = 0; i < Engine::kWavePoints; ++i)
+        { double b = e.wvBefore[(size_t) i].load(), a = e.wvAfter[(size_t) i].load(); num += a * b; nb += b * b; na += a * a; }
+        report << "READOUT," << tag << ",turned=" << juce::radiansToDegrees(e.uiTarget.load())
+               << ",corr_before_after=" << num / std::sqrt(nb * na + 1e-30) << ",hits=" << e.uiHitCount.load() << ",waves=" << e.wvVersion.load() << "\n";
+    }
     editor.refreshNow();
     editor.resized();
     editor.repaint();
@@ -172,6 +181,7 @@ int main(int argc, char** argv)
     report << "type,tag,details_a,details_b,details_c\n";
 
     AutoPhaseAudioProcessor processor;
+    processor.setRateAndBufferSizeDetails(48000.0, 800);
     processor.prepareToPlay(48000.0, 800);
 
     AutoPhaseAudioProcessorEditor editor(processor);
@@ -181,46 +191,38 @@ int main(int argc, char** argv)
     bool ok = true;
 
     runBlocks(processor, editor, 0.5, false);
-    ok = captureAt(editor, "simple_no_kick", outputDir, report) && ok;
+    ok = captureAt(editor, "no_kick", outputDir, report) && ok;
 
-    runBlocks(processor, editor, 3.1, true);
-    ok = captureAt(editor, "simple_running", outputDir, report) && ok;
+    processor.startLearn();
+    runBlocks(processor, editor, 0.5, false);
+    ok = captureAt(editor, "learn_no_kick", outputDir, report) && ok;
 
-    setParam(processor, "fix", 60.f);
-    setParam(processor, "subOnly", 0.f);
-    runBlocks(processor, editor, 1.0, true);
-    ok = captureAt(editor, "simple_fix60_full", outputDir, report) && ok;
-    setParam(processor, "fix", 100.f);
-    setParam(processor, "subOnly", 1.f);
+    runBlocks(processor, editor, 1.6, true);
+    ok = captureAt(editor, "learning", outputDir, report) && ok;
 
-    setParam(processor, "mode", 1.f);
-    runBlocks(processor, editor, 1.0, true);
-    ok = captureAt(editor, "locked_running", outputDir, report) && ok;
+    runBlocks(processor, editor, 3.5, true);
+    ok = captureAt(editor, "learned", outputDir, report) && ok;
+
+    processor.fix();
+    runBlocks(processor, editor, 5.0, true);
+    ok = captureAt(editor, "fixed_before_now", outputDir, report) && ok;
 
     runBlocks(processor, editor, 0.73, true);
-    ok = captureAt(editor, "locked_mid_glide", outputDir, report) && ok;
+    ok = captureAt(editor, "running_later", outputDir, report) && ok;
 
-    editor.showView(1);
-    ok = captureAt(editor, "waves_auto", outputDir, report) && ok;
-    setParam(processor, "phaseOn", 0.f);
-    runBlocks(processor, editor, 1.0, true);
-    ok = captureAt(editor, "waves_phase_off", outputDir, report) && ok;
-    setParam(processor, "phaseOn", 1.f);
-    editor.showView(0);
+    setParam(processor, "amount", 50.f);
+    runBlocks(processor, editor, 1.5, true);
+    ok = captureAt(editor, "amount_50", outputDir, report) && ok;
+    setParam(processor, "amount", 100.f);
 
-    setParam(processor, "duckTarget", 2.f);
-    setParam(processor, "phaseMode", 1.f);
-    setParam(processor, "phaseAngle", -60.f);
-    setParam(processor, "duckRate", 1.f);
-    processor.setShape(DuckShape::preset(1));
-    processor.shapeVersion.fetch_add(1);
-    runBlocks(processor, editor, 1.2, true);
-    ok = captureAt(editor, "band_manual_step", outputDir, report) && ok;
+    setParam(processor, "auto", 0.f);
+    runBlocks(processor, editor, 1.5, true);
+    ok = captureAt(editor, "auto_off", outputDir, report) && ok;
+    setParam(processor, "auto", 1.f);
 
-    setParam(processor, "phaseOn", 0.f);
-    setParam(processor, "spaceOn", 0.f);
-    runBlocks(processor, editor, 1.0, true);
-    ok = captureAt(editor, "phase_space_off", outputDir, report) && ok;
+    runBlocks(processor, editor, 1.5, true);
+    runBlocks(processor, editor, 3.0, false);
+    ok = captureAt(editor, "kick_stopped", outputDir, report) && ok;
 
     report.close();
 

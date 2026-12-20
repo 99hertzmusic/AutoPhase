@@ -2,9 +2,8 @@
 #include <JuceHeader.h>
 #include "DSP/Engine.h"
 
-// Goes on the BASS. Route the kick into the sidechain. On every kick the bass is ducked (Simple:
-// following the kick itself; Advanced: by the drawn curve), phase-rotated to add up with the
-// kick, and carved where the two overlap.
+// Goes on the BASS. Route the kick into the sidechain: it is only the reference. On every kick the
+// bass is phase-rotated so it pushes the same way as the kick. Nothing is ducked or cut.
 class AutoPhaseAudioProcessor : public juce::AudioProcessor
 {
 public:
@@ -46,26 +45,18 @@ public:
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
 
     Engine& getEngine() { return engine; }
-    static constexpr float kSimpleSplitHz = 120.f;   // SUB ONLY on the Simple page ducks below this
-    int uiView = 0;   // big display: 0 curve, 1 waves (editor only, kept while the plugin is open)
     bool isSidechainConnected() const { return sidechainConnected.load(); }
 
-    // The drawn duck shape. Message thread only; setShape also publishes it to the audio thread.
-    const DuckShape& getShape() const { return shape; }
-    void setShape(const DuckShape&);
-    std::atomic<int> shapeVersion { 0 };   // bumps when the shape changes from outside the editor
-
-    static const juce::StringArray& rateNames();
-    static double rateBeats(int index);
-    double getBpm() const { return lastBpm.load(); }
+    // LEARN: audio passes through untouched (AUTO off) while the next kicks are measured.
+    void startLearn();
+    // FIX: AUTO on.
+    void fix();
 
 private:
     Engine engine;
-    DuckShape shape = DuckShape::preset(0);
     juce::HeapBlock<float> kickMono;
     int kickMonoSize = 0;
     std::atomic<bool> sidechainConnected { false };
-    std::atomic<double> lastBpm { 120.0 };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(AutoPhaseAudioProcessor)
 };
