@@ -183,6 +183,7 @@ int main(int argc, char** argv)
     report << "type,tag,details_a,details_b,details_c\n";
 
     AutoPhaseAudioProcessor processor;
+    { hz::LicenceInfo li; li.kind = hz::LicenceInfo::pro; processor.setLicenceInfo(li); }   // the unlocked screens show LICENSED
     processor.setRateAndBufferSizeDetails(48000.0, 800);
     processor.prepareToPlay(48000.0, 800);
 
@@ -286,7 +287,7 @@ int main(int argc, char** argv)
             for (auto* c : fe.getChildren()) if (dynamic_cast<hzui::ProPanel*>(c) != nullptr) c->setVisible(false);
         }
         // trial started / key pasted: everything unlocks, FIX works
-        fp.upgraded.store(true); ++fp.licenceVersion;
+        { hz::LicenceInfo li; li.kind = hz::LicenceInfo::trial; li.expires = juce::Time::currentTimeMillis() / 1000 + 7 * 86400 - 60; fp.setLicenceInfo(li); }
         fe.refreshNow();
         if (auto* fix = find("FIX")) fix->onClick();
         processMessages();
