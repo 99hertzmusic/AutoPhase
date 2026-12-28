@@ -8,3 +8,7 @@ xcuserdata/
 *.exe
 *.zip
 __pycache__/
+*.key
+*.act
+.env
+dist/

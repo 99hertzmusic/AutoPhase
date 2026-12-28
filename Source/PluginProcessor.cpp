@@ -22,6 +22,17 @@ AutoPhaseAudioProcessor::AutoPhaseAudioProcessor()
           .withInput("Kick", juce::AudioChannelSet::stereo(), true)),
       apvts(*this, nullptr, "AutoPhase", createParameterLayout())
 {
+#if AUTOPHASE_DIAG || AUTOPHASE_UI_TEST
+    upgraded.store(true);   // the offline tests run the full plugin; the lock tests switch it off
+#else
+    setLicenceInfo(licence.check());
+    licenceWatcher = std::make_unique<hz::LicenceWatcher>(licence, licenceInfo, [this] (const hz::LicenceInfo& i) { setLicenceInfo(i); });
+#endif
+}
+
+AutoPhaseAudioProcessor::~AutoPhaseAudioProcessor()
+{
+    licenceWatcher.reset();
 }
 
 bool AutoPhaseAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
@@ -52,7 +63,7 @@ void AutoPhaseAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juc
     auto param = [this] (const char* id) { return apvts.getRawParameterValue(id)->load(); };
 
     Engine::Settings s;
-    s.autoOn = param("auto") > 0.5f;
+    s.autoOn = param("auto") > 0.5f && upgraded.load();   // locked: AUTO off = bit-exact passthrough (LEARN still runs)
     s.amount = param("amount") / 100.f;
     engine.setSettings(s);
 
@@ -99,6 +110,7 @@ void AutoPhaseAudioProcessor::startLearn()
 
 void AutoPhaseAudioProcessor::fix()
 {
+    if (! upgraded.load()) return;
     setParamFromUi(apvts, "auto", 1.f);
 }
 
@@ -114,7 +126,7 @@ juce::AudioProcessorEditor* AutoPhaseAudioProcessor::createEditor()
 void AutoPhaseAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
 {
     auto state = apvts.copyState();
-    state.setProperty("version", "0.4", nullptr);
+    state.setProperty("version", "1.0", nullptr);
     auto r = engine.getLearnResult();
     if (r.hits > 0)
     {

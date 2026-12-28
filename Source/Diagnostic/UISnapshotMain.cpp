@@ -144,7 +144,9 @@ bool captureAt(AutoPhaseAudioProcessorEditor& editor, const juce::String& tag,
     editor.repaint();
     processMessages();
 
-    auto image = editor.createComponentSnapshot(editor.getLocalBounds(), true, 1.0f);
+    // AUTOPHASE_SNAP_SCALE=2 renders at 2x (sales-page pictures); layout checks are the same at any scale.
+    const float scale = (float) juce::jlimit(1.0, 4.0, juce::SystemStats::getEnvironmentVariable("AUTOPHASE_SNAP_SCALE", "1").getDoubleValue());
+    auto image = editor.createComponentSnapshot(editor.getLocalBounds(), true, scale);
     auto output = outputDir.getChildFile("autophase_ui_" + tag + ".png");
     auto changedPixels = countChangedPixels(image);
     auto wrote = writePng(image, output);
@@ -223,6 +225,76 @@ int main(int argc, char** argv)
     runBlocks(processor, editor, 1.5, true);
     runBlocks(processor, editor, 3.0, false);
     ok = captureAt(editor, "kick_stopped", outputDir, report) && ok;
+
+    // ---- Free (no trial / key): LEARN works, FIX / AUTO / AMOUNT are padlocked and open the upgrade panel.
+    auto uiCheck = [&] (bool pass, const char* what)
+    {
+        std::cout << "  [" << (pass ? "PASS" : "FAIL") << "] " << what << "\n";
+        report << "CHECK," << (pass ? "PASS" : "FAIL") << "," << what << "\n";
+        ok = pass && ok;
+    };
+    {
+        AutoPhaseAudioProcessor fp;
+        fp.upgraded.store(false); ++fp.licenceVersion;
+        fp.setRateAndBufferSizeDetails(48000.0, 800);
+        fp.prepareToPlay(48000.0, 800);
+        AutoPhaseAudioProcessorEditor fe(fp);
+        fe.setSize(kWidth, kHeight);
+        processMessages();
+        auto find = [&fe] (const juce::String& text) -> juce::Button*
+        {
+            for (auto* c : fe.getChildren())
+                if (auto* b = dynamic_cast<juce::TextButton*>(c); b != nullptr && b->getButtonText() == text) return b;
+            return nullptr;
+        };
+        runBlocks(fp, fe, 0.5, true);
+        ok = captureAt(fe, "free_locked", outputDir, report) && ok;
+        auto* licenceBtn = find("UNLOCK FIX: 7-DAY FREE TRIAL");
+        uiCheck(licenceBtn != nullptr && licenceBtn->isVisible() && fe.getLocalBounds().contains(licenceBtn->getBounds()),
+                "free: UNLOCK FIX: 7-DAY FREE TRIAL button is visible in the header");
+        fp.startLearn();
+        runBlocks(fp, fe, 5.0, true);
+        ok = captureAt(fe, "free_learned", outputDir, report) && ok;
+        uiCheck(fp.getEngine().learnState.load() == Engine::learnDone, "free: LEARN finishes and shows its verdict");
+        const float autoBefore = fp.apvts.getRawParameterValue("auto")->load();
+        if (auto* fix = find("FIX")) fix->onClick();
+        processMessages();
+        uiCheck(fe.proPanelShown() && fp.apvts.getRawParameterValue("auto")->load() == autoBefore,
+                "free: FIX opens the upgrade panel and doesn't switch AUTO on");
+        ok = captureAt(fe, "free_fix_opens_upgrade", outputDir, report) && ok;
+        for (auto* c : fe.getChildren()) if (dynamic_cast<hzui::ProPanel*>(c) != nullptr) c->setVisible(false);
+        if (auto* au = find("AUTO")) au->onClick();
+        processMessages();
+        uiCheck(fe.proPanelShown() && fp.apvts.getRawParameterValue("auto")->load() == autoBefore,
+                "free: AUTO opens the upgrade panel and doesn't change the parameter");
+        for (auto* c : fe.getChildren()) if (dynamic_cast<hzui::ProPanel*>(c) != nullptr) c->setVisible(false);
+        hzui::Dial* dial = nullptr;
+        for (auto* c : fe.getChildren()) if (auto* d = dynamic_cast<hzui::Dial*>(c)) dial = d;
+        uiCheck(dial != nullptr && dial->locked, "free: AMOUNT dial is padlocked");
+        if (dial != nullptr)
+        {
+            const auto amountBefore = fp.apvts.getRawParameterValue("amount")->load();
+            auto pos = dial->getLocalBounds().getCentre().toFloat();
+            juce::MouseEvent down(juce::Desktop::getInstance().getMainMouseSource(), pos, {}, 1.f, 0.f, 0.f, 0.f, 0.f,
+                                  dial, dial, juce::Time::getCurrentTime(), pos, juce::Time::getCurrentTime(), 1, false);
+            dial->mouseDown(down);
+            juce::MouseEvent drag(juce::Desktop::getInstance().getMainMouseSource(), pos.translated(0, -60), {}, 1.f, 0.f, 0.f, 0.f, 0.f,
+                                  dial, dial, juce::Time::getCurrentTime(), pos, juce::Time::getCurrentTime(), 1, false);
+            dial->mouseDrag(drag);
+            uiCheck(fe.proPanelShown() && fp.apvts.getRawParameterValue("amount")->load() == amountBefore,
+                    "free: AMOUNT click opens the upgrade panel and doesn't turn");
+            for (auto* c : fe.getChildren()) if (dynamic_cast<hzui::ProPanel*>(c) != nullptr) c->setVisible(false);
+        }
+        // trial started / key pasted: everything unlocks, FIX works
+        fp.upgraded.store(true); ++fp.licenceVersion;
+        fe.refreshNow();
+        if (auto* fix = find("FIX")) fix->onClick();
+        processMessages();
+        runBlocks(fp, fe, 5.0, true);
+        uiCheck(! fe.proPanelShown() && fp.apvts.getRawParameterValue("auto")->load() > 0.5f && dial != nullptr && ! dial->locked,
+                "unlocked: FIX turns AUTO on, AMOUNT unlocked, no panel");
+        ok = captureAt(fe, "unlocked_fixed", outputDir, report) && ok;
+    }
 
     report.close();
 

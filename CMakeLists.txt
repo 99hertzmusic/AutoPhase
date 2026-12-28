@@ -1,14 +1,17 @@
 cmake_minimum_required(VERSION 3.22)
 
+set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")   # must come before project()
 set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "Build universal macOS binaries")
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")   # self-contained Windows build, no VC++ redist needed
 
-project(AutoPhase VERSION 0.4.0 LANGUAGES C CXX)
+project(AutoPhase VERSION 1.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")
 
 option(AUTOPHASE_BUILD_STANDALONE "Build the standalone app" ON)
+option(AUTOPHASE_BUILD_TEST "Build the offline test + UI snapshot apps" ON)
+option(AUTOPHASE_COPY_PLUGIN_AFTER_BUILD "Install the plugin into ~/Library after each build" ON)
 
 set(AUTOPHASE_FORMATS VST3)
 if(APPLE)
@@ -28,7 +31,7 @@ else()
     FetchContent_Declare(
         JUCE
         GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
-        GIT_TAG 8.0.8
+        GIT_TAG 8.0.13
     )
 endif()
 
@@ -48,15 +51,27 @@ juce_add_plugin(AutoPhase
     VST3_CATEGORIES Fx Tools
     AU_MAIN_TYPE kAudioUnitType_Effect
     EDITOR_WANTS_KEYBOARD_FOCUS FALSE
-    COPY_PLUGIN_AFTER_BUILD TRUE
+    COPY_PLUGIN_AFTER_BUILD ${AUTOPHASE_COPY_PLUGIN_AFTER_BUILD}
 )
 
 juce_generate_juce_header(AutoPhase)
+
+# Family upgrade panel fonts (OFL: Barlow Condensed + Share Tech Mono)
+juce_add_binary_data(AutoPhaseData SOURCES
+    Resources/Fonts/BarlowCondensed-Bold.ttf
+    Resources/Fonts/BarlowCondensed-SemiBold.ttf
+    Resources/Fonts/BarlowCondensed-Medium.ttf
+    Resources/Fonts/ShareTechMono-Regular.ttf)
+set_target_properties(AutoPhaseData PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+# Licence (free LEARN, FIX/AUTO/AMOUNT need the 7-day trial or a key). Shared with every 99Hertz plugin.
+set(AUTOPHASE_LICENCE_SOURCES Source/Licence/Licence.cpp Source/Licence/tweetnacl.c)
 
 target_sources(AutoPhase PRIVATE
     Source/PluginProcessor.cpp
     Source/PluginEditor.cpp
     Source/DSP/Engine.cpp
+    ${AUTOPHASE_LICENCE_SOURCES}
 )
 
 target_include_directories(AutoPhase PRIVATE Source)
@@ -68,6 +83,8 @@ target_compile_definitions(AutoPhase PUBLIC
 )
 
 target_link_libraries(AutoPhase PRIVATE
+    AutoPhaseData
+    juce::juce_cryptography
     juce::juce_audio_utils
     juce::juce_audio_processors
     juce::juce_dsp
@@ -78,6 +95,7 @@ target_link_libraries(AutoPhase PRIVATE
     juce::juce_recommended_warning_flags
 )
 
+if(AUTOPHASE_BUILD_TEST)
 # ============================================================================
 #  Diagnostic runner — headless, no GUI
 # ============================================================================
@@ -87,6 +105,7 @@ target_sources(AutoPhaseDiag PRIVATE
     Source/Diagnostic/DiagMain.cpp
     Source/PluginProcessor.cpp
     Source/DSP/Engine.cpp
+    ${AUTOPHASE_LICENCE_SOURCES}
 )
 
 target_include_directories(AutoPhaseDiag PRIVATE Source)
@@ -102,6 +121,7 @@ target_compile_definitions(AutoPhaseDiag PRIVATE
 juce_generate_juce_header(AutoPhaseDiag)
 
 target_link_libraries(AutoPhaseDiag PRIVATE
+    juce::juce_cryptography
     juce::juce_audio_utils
     juce::juce_audio_processors
     juce::juce_dsp
@@ -121,6 +141,7 @@ target_sources(AutoPhaseUISnapshot PRIVATE
     Source/PluginProcessor.cpp
     Source/PluginEditor.cpp
     Source/DSP/Engine.cpp
+    ${AUTOPHASE_LICENCE_SOURCES}
 )
 
 target_include_directories(AutoPhaseUISnapshot PRIVATE Source)
@@ -136,6 +157,8 @@ target_compile_definitions(AutoPhaseUISnapshot PRIVATE
 juce_generate_juce_header(AutoPhaseUISnapshot)
 
 target_link_libraries(AutoPhaseUISnapshot PRIVATE
+    AutoPhaseData
+    juce::juce_cryptography
     juce::juce_audio_utils
     juce::juce_audio_processors
     juce::juce_dsp
@@ -144,3 +167,4 @@ target_link_libraries(AutoPhaseUISnapshot PRIVATE
     juce::juce_recommended_config_flags
     juce::juce_recommended_warning_flags
 )
+endif()

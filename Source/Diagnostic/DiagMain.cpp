@@ -1,4 +1,4 @@
-// Headless test runner for AutoPhase 0.4 (phase only).
+// Headless test runner for AutoPhase 1.0 (phase only; LEARN free, FIX / AUTO / AMOUNT the upgrade).
 //
 //   AutoPhaseDiag                          run the self-test (exit 0 = pass); --only <group>
 //   AutoPhaseDiag --kick k.wav --bass b.wav [--out dir]
@@ -141,6 +141,7 @@ struct Config
     float forced = kNaN;
     bool  trace = false;
     bool  kickBusOff = false;   // sidechain bus disabled (host passes no kick)
+    bool  locked = false;       // no trial / key: FIX, AUTO and AMOUNT are the upgrade
 };
 
 Config forcedAt(float angle) { Config c; c.forced = angle; return c; }
@@ -158,6 +159,7 @@ void setP(AutoPhaseAudioProcessor& p, const char* id, float v)
 Render render(double fs, const Signal& bass, const Signal* kick, int block = 512, Config cfg = {})
 {
     AutoPhaseAudioProcessor p;
+    if (cfg.locked) p.upgraded.store(false);
     setP(p, "auto", cfg.autoOn ? 1.f : 0.f);
     setP(p, "amount", cfg.amount);
     if (cfg.kickBusOff)
@@ -309,9 +311,10 @@ Scores scoreScene(double fs, const Scene& sc, Config cfg = {})
 struct Learned { Engine::LearnResult r; bool untouched = true; bool done = false; };
 
 // Press LEARN at the start and play the clip; checks the audio stays bit-exact the whole time.
-Learned learnOn(double fs, const Signal& bass, const Signal& kick, int block = 512)
+Learned learnOn(double fs, const Signal& bass, const Signal& kick, int block = 512, bool locked = false)
 {
     AutoPhaseAudioProcessor p;
+    if (locked) p.upgraded.store(false);
     p.prepareToPlay(fs, block);
     p.startLearn();
     const int D = p.getLatencySamples(), N = (int) bass.size();
@@ -698,6 +701,88 @@ void testAllocations(double fs)
               "block " + juce::String(block) + ": " + juce::String(allocs) + " allocations in processBlock over "
               + juce::String(p.getEngine().uiHitCount.load()) + " hits");
     }
+}
+
+// Licence: LEARN and its verdict are free; FIX / AUTO / AMOUNT need the trial or a key.
+// Locked = bit-exact passthrough whatever AUTO and AMOUNT say.
+void testLicence(double fs)
+{
+    std::printf("\nLicence at %.0f Hz: LEARN free, FIX is the upgrade\n", fs);
+    auto sc = synth(fs, 2, 55.f, { 55.f, 65.41f, 41.2f, 49.f });
+    sc.bass.resize(sc.bass.size() + (size_t) fs, 0.f); sc.kick.resize(sc.bass.size(), 0.f);
+    const int N = (int) sc.bass.size();
+    auto exact = [&] (const Render& r)
+    {
+        for (int i = 0; i < N; ++i)
+        {
+            const float want = i - r.latency >= 0 ? sc.bass[(size_t) (i - r.latency)] : 0.f;
+            if (r.out[(size_t) i] != want || r.outR[(size_t) i] != want) return false;
+        }
+        return true;
+    };
+    Config lockedCfg; lockedCfg.locked = true;
+    auto lockedRun = render(fs, sc.bass, &sc.kick, 512, lockedCfg);
+    check(exact(lockedRun), "locked, AUTO on, AMOUNT 100%, kicks in: bit-exact passthrough");
+    Config lockedHalf = lockedCfg; lockedHalf.amount = 50.f;
+    check(exact(render(fs, sc.bass, &sc.kick, 256, lockedHalf)), "locked, AMOUNT 50%, 256-sample blocks: bit-exact passthrough");
+    check(! exact(render(fs, sc.bass, &sc.kick)), "unlocked (trial / key), same input: AUTO turns the bass");
+
+    // LEARN works the same without a licence (same verdict, audio untouched)
+    auto free = learnOn(fs, sc.bass, sc.kick, 512, true), paid = learnOn(fs, sc.bass, sc.kick, 512, false);
+    check(free.done && free.untouched && free.r.hits == paid.r.hits && std::abs(free.r.lossDb - paid.r.lossDb) < 1e-6f
+          && std::abs(free.r.score - paid.r.score) < 1e-6f,
+          "locked: LEARN finishes 8 kicks, audio bit-exact, same verdict as unlocked ("
+          + juce::String(juce::roundToInt(free.r.score)) + "%, " + juce::String(free.r.lossDb, 2) + " dB)");
+
+    // FIX while locked does nothing; unlocking (trial started / key pasted) lets it run; locking again
+    // (trial ran out) returns to bit-exact passthrough.
+    AutoPhaseAudioProcessor p; p.upgraded.store(false);
+    p.prepareToPlay(fs, 512);
+    const int D = p.getLatencySamples();
+    p.startLearn();
+    juce::AudioBuffer<float> buf(4, 512); juce::MidiBuffer midi;
+    auto autoParam = [&p] { return p.apvts.getRawParameterValue("auto")->load(); };
+    // Stream the scene, keeping input and output, and compare against the delayed input.
+    std::vector<float> inL, outL;
+    auto stream = [&] (int reps)
+    {
+        for (int rep = 0; rep < reps; ++rep)
+            for (int pos = 0; pos + 512 <= N; pos += 512)
+            {
+                for (int c = 0; c < 2; ++c) buf.copyFrom(c, 0, sc.bass.data() + pos, 512);
+                for (int c = 2; c < 4; ++c) buf.copyFrom(c, 0, sc.kick.data() + pos, 512);
+                inL.insert(inL.end(), sc.bass.data() + pos, sc.bass.data() + pos + 512);
+                p.processBlock(buf, midi);
+                outL.insert(outL.end(), buf.getReadPointer(0), buf.getReadPointer(0) + 512);
+            }
+    };
+    auto untouchedFrom = [&] (size_t from)
+    {
+        for (size_t i = juce::jmax(from, (size_t) D); i < outL.size(); ++i)
+            if (outL[i] != inL[i - (size_t) D]) return false;
+        return true;
+    };
+    stream(1);
+    const bool learned = p.getEngine().learnState.load() == Engine::learnDone;
+    p.fix();
+    stream(1);
+    check(learned && autoParam() < 0.5f && untouchedFrom(0),
+          "locked: LEARN gives its verdict, FIX leaves AUTO off and the bass bit-exact");
+    p.upgraded.store(true);   // trial started / key pasted
+    p.fix();
+    const size_t afterUnlock = outL.size();
+    stream(1);
+    bool moved = false;
+    for (size_t i = afterUnlock; i < outL.size(); ++i) if (outL[i] != inL[i - (size_t) D]) { moved = true; break; }
+    check(autoParam() > 0.5f && moved && p.getEngine().afterCount.load() > 0, "unlocked: FIX turns AUTO on and the bass is turned (BEFORE/NOW shown)");
+    p.upgraded.store(false);  // trial ran out mid-session
+    const size_t afterRelock = outL.size();
+    stream(1);
+    check(untouchedFrom(afterRelock + (size_t) (0.5 * fs)), "trial ends mid-session: bit-exact passthrough again within 0.5 s");
+
+    // the licence file this plugin reads
+    hz::Licence l(aph::licenceProduct);
+    check(l.keyFile().getFileName() == "autophase.key" && l.product == "autophase", "licence id 'autophase' (reads autophase.key)");
 }
 
 void testState()
@@ -1139,7 +1224,15 @@ int main(int argc, char** argv)
                             outArg.isNotEmpty() ? cwd.getChildFile(outArg) : cwd.getChildFile("autophase_out"));
     }
 
-    std::printf("AutoPhase 0.4 self-test (phase only)\n");
+    if (argValue(argc, argv, "--only") == "mykey")   // Sam's Mac: does the saved key unlock AutoPhase? (never prints the key)
+    {
+        auto info = hz::Licence(aph::licenceProduct).check();
+        const char* k[] = { "none", "trial", "pro", "trialExpired", "invalid", "saveFailed", "needsActivation" };
+        std::printf("autophase licence on this Mac: %s, product %s, unlocked %s\n", k[(int) info.kind],
+                    info.product.toRawUTF8(), info.unlocked() ? "yes" : "no");
+        return info.unlocked() ? 0 : 1;
+    }
+    std::printf("AutoPhase 1.0 self-test (phase only; LEARN free, FIX the upgrade)\n");
     auto only = argValue(argc, argv, "--only");
     auto want = [&] (const char* name) { return only.isEmpty() || only == name; };
     if (want("lock"))    for (double fs : { 44100.0, 48000.0, 96000.0 }) testLocking(fs);
@@ -1151,6 +1244,7 @@ int main(int argc, char** argv)
     if (want("flat"))    for (double fs : { 44100.0, 96000.0 }) testFlat(fs);
     if (want("alloc"))   testAllocations(48000);
     if (want("state"))   testState();
+    if (want("licence")) for (double fs : { 44100.0, 48000.0 }) testLicence(fs);
     if (want("blocks"))  testBlockSizes(48000);
     if (want("waves"))   testWaves(48000);
     if (want("detect"))  for (double fs : { 44100.0, 96000.0 }) testDetect(fs);

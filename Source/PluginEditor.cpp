@@ -1,4 +1,6 @@
 #include "PluginEditor.h"
+#define HZ_ACCENT 0xff00c8ff   // AutoPhase cyan
+#include "UI/Look.h"
 
 using namespace AutoPhasePalette;
 
@@ -20,27 +22,56 @@ void configureValue(juce::Label& l, float size, juce::Colour c)
 }
 
 constexpr int kWidth = 860, kHeight = 610;
+
+hzui::LicenceHost hostFor(AutoPhaseAudioProcessor& p)
+{
+    hzui::LicenceHost h;
+    h.licence = &p.licence;
+    h.info = [&p] { return p.licenceInfo; };
+    h.setInfo = [&p] (const hz::LicenceInfo& i) { p.setLicenceInfo(i); };
+    h.title = "AUTOPHASE";
+    h.features = { "FIX: the bass turns on every kick so they push together",
+                   "BEFORE / NOW: how in phase it was, and how it is now",
+                   "AUTO + AMOUNT: keep it locked, choose how far",
+                   "Every future upgrade feature" };
+    h.buyUrl = aph::buyUrl;
+    return h;
+}
 }
 
 AutoPhaseAudioProcessorEditor::AutoPhaseAudioProcessorEditor(AutoPhaseAudioProcessor& p)
-    : AudioProcessorEditor(&p), processor(p), waveView(p.getEngine()), learnView(p.getEngine())
+    : AudioProcessorEditor(&p), processor(p), waveView(p.getEngine()), learnView(p.getEngine()), proPanel(hostFor(p))
 {
     setLookAndFeel(&laf);
     addAndMakeVisible(waveView);
     addAndMakeVisible(learnView);
 
     learnButton.onClick = [this] { processor.startLearn(); };
-    fixButton.onClick   = [this] { processor.fix(); };
+    fixButton.onClick   = [this]
+    {
+        if (fixLocked()) { openPro("FIX IS PART OF THE UPGRADE. LEARN STAYS FREE"); return; }
+        processor.fix();
+    };
     addAndMakeVisible(learnButton);
     addAndMakeVisible(fixButton);
 
-    autoButton.setClickingTogglesState(true);
-    autoAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(processor.apvts, "auto", autoButton);
+    // AUTO is driven by hand (not a ButtonAttachment) so a locked click never changes the parameter.
+    autoButton.onClick = [this]
+    {
+        if (fixLocked()) { openPro("AUTO IS PART OF THE UPGRADE. LEARN STAYS FREE"); return; }
+        if (auto* prm = processor.apvts.getParameter("auto"))
+        {
+            prm->beginChangeGesture();
+            prm->setValueNotifyingHost(prm->getValue() > 0.5f ? 0.f : 1.f);
+            prm->endChangeGesture();
+        }
+    };
     addAndMakeVisible(autoButton);
 
     amountSlider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
     amountSlider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
     amountAtt = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(processor.apvts, "amount", amountSlider);
+    amountSlider.onLockedClick = [this] { openPro("AMOUNT IS PART OF THE UPGRADE. LEARN STAYS FREE"); };
     addAndMakeVisible(amountSlider);
 
     configureCaption(amountCap, "AMOUNT");
@@ -53,6 +84,14 @@ AutoPhaseAudioProcessorEditor::AutoPhaseAudioProcessorEditor(AutoPhaseAudioProce
     latencyLabel.setColour(juce::Label::textColourId, muted.withAlpha(0.8f));
     addAndMakeVisible(latencyLabel);
 
+    licenceButton.onClick = [this] { openPro({}); };
+    licenceButton.setTooltip("Free: LEARN tells you how in phase the kick and bass are. The upgrade adds FIX, AUTO and AMOUNT.");
+    addAndMakeVisible(licenceButton);
+    proLaf = std::make_unique<hzui::HardwareLookAndFeel>();
+    proPanel.setLookAndFeel(proLaf.get());
+    proPanel.onLicenceChanged = [this] { timerCallback(); repaint(); };
+    addChildComponent(proPanel);
+
     setSize(kWidth, kHeight);
     timerCallback();
     startTimerHz(60);
@@ -60,11 +99,49 @@ AutoPhaseAudioProcessorEditor::AutoPhaseAudioProcessorEditor(AutoPhaseAudioProce
 
 AutoPhaseAudioProcessorEditor::~AutoPhaseAudioProcessorEditor()
 {
+    proPanel.setLookAndFeel(nullptr);
     setLookAndFeel(nullptr);
+}
+
+void AutoPhaseAudioProcessorEditor::updateLicenceButton()
+{
+    const auto& li = processor.licenceInfo;
+    const auto t = li.kind == hz::LicenceInfo::none || li.kind == hz::LicenceInfo::invalid ? juce::String("UNLOCK FIX: 7-DAY FREE TRIAL")
+                                                                                         : li.buttonText();
+    const bool warn = li.kind == hz::LicenceInfo::trialExpired || li.kind == hz::LicenceInfo::needsActivation;
+    if (licenceButton.getButtonText() != t || (bool) licenceButton.getProperties()["warn"] != warn)
+    {
+        licenceButton.setButtonText(t);
+        licenceButton.getProperties().set("warn", warn);
+        licenceButton.setColour(juce::TextButton::textColourOffId, warn ? amber : li.unlocked() ? muted : cyan);
+        resized();
+    }
+}
+
+// Padlocks on everything the upgrade adds (always visible, no hover).
+void AutoPhaseAudioProcessorEditor::paintOverChildren(juce::Graphics& g)
+{
+    if (! fixLocked() || proPanel.isVisible()) return;
+    auto lockOn = [&g] (juce::Rectangle<int> b)
+    {
+        hzui::padlock(g, juce::Rectangle<float>((float) b.getRight() - 17.f, (float) b.getY() + 5.f, 10.f, 12.f), amber);
+    };
+    lockOn(fixButton.getBounds());
+    lockOn(autoButton.getBounds());
+    auto kb = amountSlider.getBounds().toFloat();
+    hzui::padlock(g, juce::Rectangle<float>(kb.getCentreX() - 7.f, kb.getCentreY() - 9.f, 14.f, 17.f), amber);
 }
 
 void AutoPhaseAudioProcessorEditor::timerCallback()
 {
+    if (const int v = processor.licenceVersion.load(); v != seenLicenceVersion)
+    {
+        seenLicenceVersion = v;
+        proPanel.licenceChanged();
+        amountSlider.setLockedShown(fixLocked());
+        updateLicenceButton();
+        repaint();
+    }
     auto& e = processor.getEngine();
     waveView.refresh();
 
@@ -90,8 +167,11 @@ void AutoPhaseAudioProcessorEditor::timerCallback()
     learnView.tick(kickIn, lock > 0.5f, snapReadouts || k >= 1.f);
     const int ls = e.learnState.load();
     learnButton.setButtonText(ls == Engine::learnRunning ? "LEARNING" : ls == Engine::learnDone ? "LEARN AGAIN" : "LEARN");
-    fixButton.setEnabled(ls == Engine::learnDone && processor.apvts.getRawParameterValue("auto")->load() < 0.5f);
-    fixButton.setButtonText(ls == Engine::learnDone && processor.apvts.getRawParameterValue("auto")->load() > 0.5f ? "FIXED" : "FIX");
+    const bool locked = fixLocked();
+    const bool autoRuns = processor.apvts.getRawParameterValue("auto")->load() > 0.5f && ! locked;
+    fixButton.setEnabled(locked || (ls == Engine::learnDone && ! autoRuns));   // locked: a click opens the upgrade
+    fixButton.setButtonText(ls == Engine::learnDone && autoRuns ? "FIXED" : "FIX");
+    autoButton.setToggleState(autoRuns, juce::dontSendNotification);
 
     snapReadouts = false;
     amountVal.setText(juce::String(juce::roundToInt((float) amountSlider.getValue())) + "%", juce::dontSendNotification);
@@ -126,7 +206,7 @@ void AutoPhaseAudioProcessorEditor::paint(juce::Graphics& g)
     drawLogo(g, header.removeFromLeft(150));
     g.setColour(muted.withAlpha(0.7f));
     g.setFont(juce::Font(juce::FontOptions{}.withHeight(11.f)));
-    g.drawText("v0.4.0 | 99Hertz", header.removeFromLeft(140), juce::Justification::centredLeft);
+    g.drawText("v" + juce::String(ProjectInfo::versionString) + " | 99Hertz", header.removeFromLeft(140), juce::Justification::centredLeft);
 
     // Kick status pill
     auto pill = statusArea.toFloat();
@@ -154,6 +234,12 @@ void AutoPhaseAudioProcessorEditor::resized()
     auto header = area.removeFromTop(40);
     headerArea = header;
     statusArea = header.removeFromRight(196).withSizeKeepingCentre(196, 28);
+    header.removeFromRight(10);
+    {
+        const int w = juce::jmin(header.getWidth() - 300, (int) std::ceil(hzui::textWidth(laf.getTextButtonFont(licenceButton, 28), licenceButton.getButtonText())) + 36);
+        licenceButton.setBounds(header.removeFromRight(juce::jmax(80, w)).withSizeKeepingCentre(juce::jmax(80, w), 28));
+    }
+    proPanel.setBounds(getLocalBounds());
 
     area.removeFromTop(6);
     latencyLabel.setBounds(area.removeFromBottom(16));

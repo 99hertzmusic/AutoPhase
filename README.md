@@ -66,3 +66,22 @@ The latency is 350 ms, and every DAW compensates for it automatically. Don't use
 `analysis/` holds the Python design work: the reference model (`sim.py`, `sim2.py`) and the
 90-degree allpass designs (`design_hilbert_digital.py` generates `Source/DSP/QuadratureTables.h`).
 The 0.3 duck + space version is in git history (commit 04df44d).
+
+## Free and upgrade (1.0)
+- **Free:** LEARN and its verdict (IN PHASE %, dB lost on the kicks, how far the bass is turned), the
+  wave display and the KICK IN / NO KICK status.
+- **Upgrade (7-day trial or a licence key):** FIX, AUTO and AMOUNT. Without it the bass passes through
+  bit-for-bit untouched, whatever AUTO and AMOUNT are set to. FIX, AUTO and AMOUNT show a padlock and
+  open the upgrade panel; the header button starts the trial or takes a key.
+- Licence id `autophase` (shared 99Hertz licence code in `Source/Licence`, keys in
+  `~/Library/Application Support/99Hertz/Licences/autophase.key`).
+
+## Build
+    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+    cmake --build build --target AutoPhaseDiag && build/AutoPhaseDiag_artefacts/Release/AutoPhaseDiag
+    cmake --build build --target AutoPhaseUISnapshot && build/AutoPhaseUISnapshot_artefacts/Release/AutoPhaseUISnapshot
+
+Windows: `.github/workflows/windows.yml` (manual run) builds the VST3 and an NSIS installer.
+
+## Licence
+AGPLv3 (see LICENSE). Fonts: Barlow Condensed and Share Tech Mono, SIL Open Font License (Resources/Fonts).

@@ -4,6 +4,9 @@
 #include "UI/AutoPhaseLookAndFeel.h"
 #include "UI/WaveView.h"
 #include "UI/LearnView.h"
+#include "UI/Widgets.h"
+
+namespace hzui { class HardwareLookAndFeel; }
 
 // One page: header with the kick status, the big wave display of the latest hit (with what AUTO
 // did to it), and underneath LEARN / FIX with where the bass already is, then AUTO and AMOUNT.
@@ -20,6 +23,8 @@ public:
 
     // Immediate refresh for the headless UI snapshot tool (no wall-clock time passes there).
     void refreshNow() { snapReadouts = true; timerCallback(); }
+    void openPro(const juce::String& reason) { proPanel.show(reason); }
+    bool proPanelShown() const { return proPanel.isVisible(); }
 
 private:
     AutoPhaseAudioProcessor& processor;
@@ -28,11 +33,19 @@ private:
     LearnView learnView;
 
     juce::TextButton learnButton { "LEARN" }, fixButton { "FIX" }, autoButton { "AUTO" };
-    juce::Slider amountSlider;
+    hzui::Dial amountSlider;
     juce::Label amountCap, amountVal, latencyLabel;
 
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> amountAtt;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> autoAtt;
+
+    // Licence: LEARN is free; FIX / AUTO / AMOUNT are the upgrade (padlocked, a click opens the panel).
+    std::unique_ptr<hzui::HardwareLookAndFeel> proLaf;   // the family look for the upgrade card
+    juce::TextButton licenceButton;
+    hzui::ProPanel proPanel;
+    int seenLicenceVersion = -1;
+    bool fixLocked() const { return ! processor.upgraded.load(); }
+    void updateLicenceButton();
+    void paintOverChildren(juce::Graphics&) override;
 
     juce::Rectangle<int> headerArea, statusArea, panelArea;
     juce::Rectangle<int> dividers[2];

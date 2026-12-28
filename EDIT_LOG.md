@@ -150,3 +150,26 @@ Sam: "AutoPhase shouldn't be a sidechain plugin? that's what AutoChain is for" -
 - Detector: sharpRise now also needs 1.5x over 10-40 ms ago, which stops a 40 Hz kick's own 5 ms energy ripple re-triggering.
 - LEARN: 8 kicks; score is the swing-weighted share of the best-angle gain (swing floored at 3 dB); loss dB; offset and circular spread, both weighted by swing. AFTER ring from the last 8 locked hits. Saved in state (Learn child).
 - Tests: 93/93 pass (lock, amount, level, clicks, passthrough, latency, flat, allocations, state incl. 0.3 sessions, blocks, waves, detect, learn, CPU 1.1%). Pack benchmark: 852 combos / 16,524 hits. Bugs found: readout showed radians as degrees; the readout angle was not relative to the dry bass.
+
+## 2026-12-28 - v1.0.0: LEARN free, FIX is the upgrade (7-day trial / key)
+Sam (28 Dec, after testing 0.4.0 in Logic: "its great"): LEARN free, FIX paid. Template: AutoDepth 1.0.0 (9829c90).
+- Licence: shared hz::Licence (Source/Licence, byte-identical with the other plugins), product id `autophase`, LicenceWatcher.
+  `upgraded` gates the engine: `autoOn = auto && upgraded`, so locked = bit-exact passthrough (AUTO off path); LEARN runs
+  either way. `fix()` does nothing while locked. Diag/UI builds start upgraded; the lock tests switch it off.
+- UI: header pill "UNLOCK FIX: 7-DAY FREE TRIAL" (then the shared TRIAL / LICENSED wording); FIX, AUTO and AMOUNT get an
+  orange padlock and open the family ProPanel (Look.h + Widgets.h copied from AutoDepth, panel drawn with
+  HardwareLookAndFeel + Barlow/Share Tech fonts). AUTO no longer uses a ButtonAttachment, so a locked click can't
+  change the parameter. AMOUNT is an hzui::Dial (locked = click opens the panel, no drag/wheel). Version text from ProjectInfo.
+- Build: deployment target moved ABOVE project() (the first release build was 26.5-only; check-mac-binaries caught it),
+  static MSVC runtime, options AUTOPHASE_BUILD_TEST / AUTOPHASE_COPY_PLUGIN_AFTER_BUILD, CI JUCE fallback 8.0.13.
+  windows.yml + scripts/installer.nsi from AutoDepth (old build-windows.yml, which ran on every push, removed). LICENSE (AGPLv3).
+- Tests: AutoPhaseDiag 109/109 (new `--only licence` at 44.1/48k: locked bit-exact at AMOUNT 100/50 and 256 blocks,
+  unlocked moves, LEARN same verdict locked, FIX locked does nothing, unlock -> FIX runs, trial ends -> bit-exact within
+  0.5 s, licence id). `--only mykey` reports the saved key (never prints it). UI snapshot: 7 new checks (pill visible,
+  LEARN free, FIX/AUTO/AMOUNT open the panel without changing anything, unlock -> FIX works), 0 layout issues.
+  AUTOPHASE_SNAP_SCALE=2 renders 2x pictures.
+- Release: release-mac.sh -> dist/1.0.0/AutoPhase-macos.pkg (7.8 MB), Developer ID, notarised + stapled,
+  check-mac-binaries OK (macOS 11, arm64 + x86_64). auval aufx APhs AHrt passes. Installed to ~/Library
+  (0.4.0 backed up to _installed-backups/AutoPhase-0.4.0-20261228-1929). Sam's all key copied to autophase.key: unlocks.
+- Staged: Desktop/TO CHECK/238 - AutoPhase 1.0 free LEARN paid FIX.
+- Next: Sam tests free -> trial -> key in Logic.
